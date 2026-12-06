@@ -40,7 +40,7 @@ export function seedClient(over: Partial<Prisma.OauthClientUncheckedCreateInput>
     data: {
       clientId,
       source: "cimd",
-      metadata: { client_id: clientId, client_name: "Test client", redirect_uris: ["https://client.example.test/cb"], token_endpoint_auth_method: "none" },
+      metadata: { client_id: clientId, client_name: "Test client", redirect_uris: ["https://client.example.test/cb"], grant_types: ["authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:device_code"], token_endpoint_auth_method: "none" },
       trustLevel: "unverified",
       expiresAt: inMinutes(60),
       ...over,

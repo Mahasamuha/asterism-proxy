@@ -4,7 +4,7 @@ import { prisma } from "../db.js";
 import { config } from "../config.js";
 import { clearSignedCookie } from "../cookies.js";
 import { createLogger } from "../logger.js";
-import { resolveClient } from "../clients/cimd.js";
+import { clientDeclaresGrantType, DEVICE_GRANT_TYPE, resolveClient } from "../clients/cimd.js";
 import { isRegisteredResource, lookupResourceServer } from "../resource-registry.js";
 import { getUpstreamAuthorizationEndpoint, startUpstreamAuth } from "../identity/oidc.js";
 import { requestsFreshSignIn } from "./fresh-sign-in.js";
@@ -153,6 +153,11 @@ deviceRouter.post("/oauth/device/code", async (req: Request, res: Response) => {
   const client = await resolveClient(clientId);
   if (!client) {
     res.status(400).json({ error: "invalid_client" });
+    return;
+  }
+  // The device grant is opt-in: a client's metadata must declare it.
+  if (!clientDeclaresGrantType(client, DEVICE_GRANT_TYPE)) {
+    res.status(400).json({ error: "unauthorized_client", error_description: "This client is not registered for the device authorization grant" });
     return;
   }
 

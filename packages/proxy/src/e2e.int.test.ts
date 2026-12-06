@@ -47,6 +47,7 @@ beforeEach(async () => {
       client_id: "https://client.example.test/e2e-client.json",
       client_name: "E2E client",
       redirect_uris: [E2E_REDIRECT_URI],
+      grant_types: ["authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:device_code"],
       token_endpoint_auth_method: "none",
     },
   });

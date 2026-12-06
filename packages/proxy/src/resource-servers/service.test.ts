@@ -361,6 +361,7 @@ describe("acceptPendingMetadata", () => {
 
 describe("removeResourceServer", () => {
   beforeEach(() => {
+    m("grant", "findMany").mockResolvedValue([]);
     m("grant", "updateMany").mockResolvedValue({ count: 0 });
     m("refreshToken", "updateMany").mockResolvedValue({ count: 0 });
   });
@@ -377,11 +378,15 @@ describe("removeResourceServer", () => {
   it("revokes every live grant and refresh token for the identifier, returns and audits the counts", async () => {
     m("resourceServer", "findUnique").mockResolvedValue(serverRow());
     m("resourceServer", "delete").mockResolvedValue({});
+    m("grant", "findMany").mockResolvedValue([{ id: "g1" }, { id: "g2" }, { id: "g3" }]);
     m("grant", "updateMany").mockResolvedValue({ count: 3 });
-    m("refreshToken", "updateMany").mockResolvedValue({ count: 5 });
+    // First call: tokens of those grants (4); second: strays whose grant was already revoked (1).
+    m("refreshToken", "updateMany").mockResolvedValueOnce({ count: 4 }).mockResolvedValueOnce({ count: 1 });
     expect(await removeResourceServer(ID, "cli")).toEqual({ grantsRevoked: 3, tokensRevoked: 5 });
-    expect(m("grant", "updateMany").mock.calls[0]![0]).toEqual({ where: { resource: ID, revokedAt: null }, data: { revokedAt: expect.any(Date) } });
-    expect(m("refreshToken", "updateMany").mock.calls[0]![0]).toEqual({ where: { resource: ID, revokedAt: null }, data: { revokedAt: expect.any(Date) } });
+    expect(m("grant", "findMany").mock.calls[0]![0].where).toEqual({ resource: ID, revokedAt: null });
+    expect(m("grant", "updateMany").mock.calls[0]![0]).toEqual({ where: { id: { in: ["g1", "g2", "g3"] }, revokedAt: null }, data: { revokedAt: expect.any(Date) } });
+    expect(m("refreshToken", "updateMany").mock.calls[0]![0].where).toEqual({ grantId: { in: ["g1", "g2", "g3"] }, revokedAt: null });
+    expect(m("refreshToken", "updateMany").mock.calls[1]![0]).toEqual({ where: { resource: ID, revokedAt: null }, data: { revokedAt: expect.any(Date) } });
     expect(auditData()[0]).toMatchObject({ action: "resource-server.remove", after: { grantsRevoked: 3, tokensRevoked: 5 } });
   });
 
@@ -449,6 +454,7 @@ describe("registry change notification", () => {
   });
 
   it("remove notifies inside its transaction", async () => {
+    m("grant", "findMany").mockResolvedValue([]);
     m("grant", "updateMany").mockResolvedValue({ count: 0 });
     m("refreshToken", "updateMany").mockResolvedValue({ count: 0 });
     m("resourceServer", "findUnique").mockResolvedValue(serverRow());

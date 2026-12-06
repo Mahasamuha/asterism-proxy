@@ -73,7 +73,7 @@ function loadPolicy(filePath: string): Policy {
 const policy = loadPolicy(config.trustPolicyPath);
 
 /** A domain entry matches the exact hostname or any of its subdomains. Only
- * meaningful for CIMD client ids (URLs) — a DCR opaque id never matches. */
+ * meaningful for CIMD client ids (URLs) — a DCR or static opaque id never matches. */
 function hostnameMatchesDomain(hostname: string, domain: string): boolean {
   return hostname === domain || hostname.endsWith(`.${domain}`);
 }
@@ -102,7 +102,7 @@ function hostAndParents(hostname: string): string[] {
   return labels.map((_, i) => labels.slice(i).join("."));
 }
 
-/** Checked before any resolution attempt (cache, CIMD fetch, or DCR lookup) —
+/** Checked before any resolution attempt (cache, CIMD fetch, DCR or static lookup) —
  * a denylisted client_id is rejected outright, overriding even a cached row
  * from before it was added to the denylist.
  *
@@ -110,7 +110,7 @@ function hostAndParents(hostname: string): string[] {
  * the `denied_clients` table, which an operator edits at runtime via the
  * deny-client CLI with no restart. A `client_id` row matches the exact id; a
  * `domain` row matches the client_id URL's hostname or any subdomain (same
- * semantics as the YAML lists). A non-URL client_id (DCR) can only match a
+ * semantics as the YAML lists). A non-URL client_id (DCR or static) can only match a
  * `client_id` row. The database check is a single query, run only when the
  * static list did not already match. */
 export async function isDenylisted(clientId: string): Promise<boolean> {
@@ -134,8 +134,9 @@ export function isAllowlisted(clientId: string): boolean {
 }
 
 /** Order per §T11: exact id allowlist -> domain allowlist -> domain_verified
- * for CIMD -> unverified for DCR. */
+ * for CIMD -> unverified for DCR. An operator-registered (static) client is
+ * allowlisted by that act, so it needs no policy-file entry. */
 export function assignTrustLevel(clientId: string, source: ClientSource): TrustLevel {
-  if (isAllowlisted(clientId)) return "allowlisted";
+  if (source === "static" || isAllowlisted(clientId)) return "allowlisted";
   return source === "cimd" ? "domain_verified" : "unverified";
 }

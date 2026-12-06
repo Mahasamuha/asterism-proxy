@@ -133,6 +133,11 @@ describe("assignTrustLevel / isAllowlisted", () => {
     expect(t.assignTrustLevel("dcr-1", "dcr")).toBe("unverified");
   });
 
+  it("an operator-registered static client is allowlisted without a policy entry", async () => {
+    const t = await load();
+    expect(t.assignTrustLevel("static_abc", "static")).toBe("allowlisted");
+  });
+
   it("domain allowlist is case-insensitive on the YAML side", async () => {
     const t = await load(`allowlist:\n  domains: ["Good.Example.ORG"]\n`);
     expect(t.isAllowlisted("https://good.example.org/c.json")).toBe(true);

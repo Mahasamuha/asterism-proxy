@@ -26,6 +26,20 @@ vi.mock("../clients/denylist.js", async (importOriginal) => {
   return { DenylistError: real.DenylistError, checkReason: real.checkReason, addDenial: vi.fn(), previewDenial: vi.fn(), removeDenial: vi.fn(), listDenials: vi.fn() };
 });
 
+vi.mock("../clients/static-clients.js", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../clients/static-clients.js")>();
+  return {
+    StaticClientError: real.StaticClientError,
+    parseRedirectUris: real.parseRedirectUris,
+    listStaticClients: vi.fn(),
+    findStaticClient: vi.fn(),
+    createStaticClient: vi.fn(),
+    updateStaticClient: vi.fn(),
+    previewStaticClientRemoval: vi.fn(),
+    removeStaticClient: vi.fn(),
+  };
+});
+
 import { prisma } from "../db.js";
 import { config } from "../config.js";
 import { getSession, reauthenticatedAt } from "../identity/session.js";
@@ -33,6 +47,7 @@ import { startUpstreamAuth } from "../identity/oidc.js";
 import { recheckUpstream } from "../identity/upstream-refresh.js";
 import * as svc from "../resource-servers/service.js";
 import * as denylist from "../clients/denylist.js";
+import * as statics from "../clients/static-clients.js";
 import { resetRateLimiters } from "../rate-limit.js";
 import { adminRouter } from "./router.js";
 
@@ -44,6 +59,12 @@ const upstream = vi.mocked(startUpstreamAuth);
 const recheck = vi.mocked(recheckUpstream);
 const s = vi.mocked(svc);
 const d = vi.mocked(denylist);
+const sc = vi.mocked(statics);
+
+const CLIENT_ID = "static_" + "A".repeat(32);
+function staticClient(over: Partial<statics.StaticClient> = {}): statics.StaticClient {
+  return { clientId: CLIENT_ID, clientName: "Lumo Desktop", redirectUris: ["http://127.0.0.1:9876/callback"], createdAt: new Date("2030-01-01T00:00:00Z"), lastSeenAt: new Date("2030-01-02T00:00:00Z"), liveGrants: 2, ...over };
+}
 
 let app: RouterApp;
 beforeAll(async () => {
@@ -95,6 +116,8 @@ beforeEach(() => {
   s.findResourceServerById.mockResolvedValue(status());
   s.listResourceServers.mockResolvedValue([status()]);
   d.listDenials.mockResolvedValue([]);
+  sc.listStaticClients.mockResolvedValue([staticClient()]);
+  sc.findStaticClient.mockResolvedValue(staticClient());
 });
 afterAll(() => Object.assign(config, { enableOidc: saved.oidc, enableLocalAccounts: saved.local, adminGroups: saved.groups }));
 
@@ -131,7 +154,7 @@ describe("access", () => {
 
   it("P0 a signed-in non-admin gets a 403 page on every page and no POST reaches the service", async () => {
     m("localUser", "findUnique").mockResolvedValue({ id: "lu1", isAdmin: false, isActive: true, user: { deactivatedAt: null } });
-    for (const p of ["/admin", "/admin/resource-servers", "/admin/resource-servers/new", "/admin/resource-servers/rs1", "/admin/resource-servers/rs1/remove", "/admin/audit", "/admin/clients"]) {
+    for (const p of ["/admin", "/admin/resource-servers", "/admin/resource-servers/new", "/admin/resource-servers/rs1", "/admin/resource-servers/rs1/remove", "/admin/audit", "/admin/clients", "/admin/registered-clients", `/admin/registered-clients/${CLIENT_ID}`, `/admin/registered-clients/${CLIENT_ID}/remove`]) {
       expect((await getPath(app.baseUrl, p)).status, p).toBe(403);
     }
     const r = await post("/admin/clients/add", { value: "evil.example.com" });
@@ -757,6 +780,189 @@ describe("client denylist", () => {
     expect(text).toContain("https://evil.example.com/c.json");
     expect(text).toContain("abuse");
     expect(text).toContain('action="/admin/clients/remove"');
+  });
+});
+
+describe("registered clients", () => {
+  const LIST = "/admin/registered-clients";
+  const ONE = `/admin/registered-clients/${CLIENT_ID}`;
+
+  it("lists clients with name, id, redirect URIs and live grants, and offers the create form", async () => {
+    const { text } = await open(LIST);
+    expect(text).toContain("Lumo Desktop");
+    expect(text).toContain(`<code>${CLIENT_ID}</code>`);
+    expect(text).toContain("http://127.0.0.1:9876/callback");
+    expect(text).toContain('action="/admin/registered-clients/create"');
+  });
+
+  it("escapes names and redirect URIs", async () => {
+    sc.listStaticClients.mockResolvedValue([staticClient({ clientName: "<script>x</script>", redirectUris: ["https://a.example/<b>"] })]);
+    const { text } = await open(LIST);
+    expect(text).toContain("&lt;script&gt;x&lt;/script&gt;");
+    expect(text).not.toContain("<script>x");
+    expect(text).not.toContain("<b>");
+  });
+
+  it("create passes parsed URIs and the actor, then goes to the client's page", async () => {
+    sc.createStaticClient.mockResolvedValue(staticClient());
+    const r = await post(`${LIST}/create`, { client_name: " Lumo Desktop ", redirect_uris: "http://127.0.0.1:9876/callback\n\nhttps://b.example/cb\n" }, LIST);
+    expect(r.res.status).toBe(302);
+    expect(r.res.headers.get("location")).toBe(`${ONE}?notice=created`);
+    expect(sc.createStaticClient).toHaveBeenCalledWith({ clientName: "Lumo Desktop", redirectUris: ["http://127.0.0.1:9876/callback", "https://b.example/cb"] }, "user:u1");
+  });
+
+  it("a create refusal is shown with 400, escaped, and keeps the input", async () => {
+    sc.createStaticClient.mockRejectedValue(new statics.StaticClientError("Bad URI <i>x</i>"));
+    const r = await post(`${LIST}/create`, { client_name: "My <client>", redirect_uris: "ftp://nope" }, LIST);
+    expect(r.res.status).toBe(400);
+    expect(r.text).toContain("Bad URI &lt;i&gt;x&lt;/i&gt;");
+    expect(r.text).toContain("My &lt;client&gt;");
+    expect(r.text).toContain("ftp://nope");
+  });
+
+  it("an unexpected error from create is not swallowed", async () => {
+    sc.createStaticClient.mockRejectedValue(new Error("db down"));
+    const r = await post(`${LIST}/create`, { client_name: "x", redirect_uris: "https://a.example/cb" }, LIST);
+    expect(r.res.status).toBe(500);
+  });
+
+  it("an over-long field is refused with 400, reaches no service, and the form keeps what was submitted", async () => {
+    const long = "https://a.example/" + "a".repeat(2100);
+    const r = await post(`${LIST}/create`, { client_name: "Kept name", redirect_uris: long }, LIST);
+    expect(r.res.status).toBe(400);
+    expect(r.text).toContain("too long");
+    expect(r.text).toContain("Kept name");
+    expect(r.text).toContain(long);
+    expect(sc.createStaticClient).not.toHaveBeenCalled();
+  });
+
+  it("an over-long field on update re-renders the client's page with the submitted text", async () => {
+    const long = "x".repeat(2100);
+    const r = await post(`${ONE}/update`, { client_name: long, redirect_uris: "https://b.example/cb" }, ONE);
+    expect(r.res.status).toBe(400);
+    expect(r.text).toContain("too long");
+    expect(r.text).toContain(long);
+    expect(r.text).toContain(CLIENT_ID);
+    expect(sc.updateStaticClient).not.toHaveBeenCalled();
+  });
+
+  it("the client page shows the id, the setup note and the edit form", async () => {
+    const { text } = await open(ONE + "?notice=created");
+    expect(text).toContain(CLIENT_ID);
+    expect(text).toContain("client secret blank");
+    expect(text).toContain("any port");
+    expect(text).toContain("device flow");
+    expect(text).toContain("revoke");
+    expect(text).toContain(`action="${ONE}/update"`);
+    expect(text).toContain("Client registered.");
+  });
+
+  it("update saves as user:<id>, redirects with a notice, and revokes nothing", async () => {
+    sc.updateStaticClient.mockResolvedValue(undefined);
+    const r = await post(`${ONE}/update`, { client_name: "Renamed", redirect_uris: "https://b.example/cb" }, ONE);
+    expect(r.res.status).toBe(302);
+    expect(r.res.headers.get("location")).toBe(`${ONE}?notice=client-saved`);
+    expect(sc.updateStaticClient).toHaveBeenCalledWith(CLIENT_ID, { clientName: "Renamed", redirectUris: ["https://b.example/cb"] }, "user:u1");
+    expect(sc.removeStaticClient).not.toHaveBeenCalled();
+    expect(sc.previewStaticClientRemoval).not.toHaveBeenCalled();
+  });
+
+  it("an update refusal is shown on the client's page with 400 and the submitted input", async () => {
+    sc.updateStaticClient.mockRejectedValue(new statics.StaticClientError("Redirect URIs must not be empty"));
+    const r = await post(`${ONE}/update`, { client_name: "Edited name", redirect_uris: "" }, ONE);
+    expect(r.res.status).toBe(400);
+    expect(r.text).toContain("Redirect URIs must not be empty");
+    expect(r.text).toContain("Edited name");
+    expect(r.text).toContain(CLIENT_ID);
+  });
+
+  it("the remove page states what will be revoked", async () => {
+    sc.previewStaticClientRemoval.mockResolvedValue({ client: staticClient(), grantsToRevoke: 3, tokensToRevoke: 4 });
+    const { text } = await open(`${ONE}/remove`);
+    expect(text).toContain("<strong>3</strong> grant(s)");
+    expect(text).toContain("<strong>4</strong> refresh token(s)");
+    expect(text).toContain("at most 15 minutes");
+    expect(text).toContain(`action="${ONE}/remove"`);
+    expect(sc.removeStaticClient).not.toHaveBeenCalled();
+  });
+
+  it("a remove-preview for a client that is gone is a 404, not a 500", async () => {
+    sc.previewStaticClientRemoval.mockRejectedValue(new sc.StaticClientError(`No registered client "${CLIENT_ID}".`));
+    expect((await getPath(app.baseUrl, `${ONE}/remove`)).status).toBe(404);
+  });
+
+  it("remove goes through the service as user:<id>, redirects to the list, and the list shows the notice", async () => {
+    sc.removeStaticClient.mockResolvedValue({ clientName: "Lumo Desktop", grantsRevoked: 3, tokensRevoked: 4 });
+    const r = await post(`${ONE}/remove`, {}, LIST);
+    expect(sc.removeStaticClient).toHaveBeenCalledWith(CLIENT_ID, "user:u1");
+    expect(r.res.status).toBe(302);
+    expect(r.res.headers.get("location")).toBe(`${LIST}?notice=client-removed`);
+    const { text } = await open(`${LIST}?notice=client-removed`);
+    expect(text).toContain("Client removed.");
+    expect(text).toContain("at most 15 minutes");
+  });
+
+  it("a remove that loses a race with another remove is a 404, not a 500", async () => {
+    sc.removeStaticClient.mockRejectedValue(new sc.StaticClientError(`No registered client "${CLIENT_ID}".`));
+    const r = await post(`${ONE}/remove`, {}, LIST);
+    expect(r.res.status).toBe(404);
+  });
+
+  it("an update of a client that is gone is a 404", async () => {
+    sc.updateStaticClient.mockRejectedValue(new sc.StaticClientError(`No registered client "${CLIENT_ID}".`));
+    sc.findStaticClient.mockResolvedValue(null);
+    const r = await post(`${ONE}/update`, { client_name: "x", redirect_uris: "https://a.example/cb" }, LIST);
+    expect(r.res.status).toBe(404);
+  });
+
+  it("an unknown or malformed id is a 404 on every route and nothing is changed", async () => {
+    sc.findStaticClient.mockResolvedValue(null);
+    sc.previewStaticClientRemoval.mockRejectedValue(new sc.StaticClientError("No registered client."));
+    sc.updateStaticClient.mockRejectedValue(new sc.StaticClientError("No registered client."));
+    sc.removeStaticClient.mockRejectedValue(new sc.StaticClientError("No registered client."));
+    for (const p of [ONE, `${ONE}/remove`, "/admin/registered-clients/bad%20id", "/admin/registered-clients/bad%20id/remove"]) expect((await getPath(app.baseUrl, p)).status, p).toBe(404);
+    expect((await post(`${ONE}/update`, { client_name: "x", redirect_uris: "https://a.example/cb" }, LIST)).res.status).toBe(404);
+    expect((await post(`${ONE}/remove`, {}, LIST)).res.status).toBe(404);
+    expect((await post("/admin/registered-clients/bad%20id/remove", {}, LIST)).res.status).toBe(404);
+    expect((await post("/admin/registered-clients/bad%20id/update", { client_name: "x", redirect_uris: "https://a.example/cb" }, LIST)).res.status).toBe(404);
+  });
+
+  const writes: [string, string, Record<string, string>][] = [
+    ["create", "/admin/registered-clients/create", { client_name: "x", redirect_uris: "https://a.example/cb" }],
+    ["update", `/admin/registered-clients/${CLIENT_ID}/update`, { client_name: "x", redirect_uris: "https://a.example/cb" }],
+    ["remove", `/admin/registered-clients/${CLIENT_ID}/remove`, {}],
+  ];
+  const untouched = () => {
+    expect(sc.createStaticClient).not.toHaveBeenCalled();
+    expect(sc.updateStaticClient).not.toHaveBeenCalled();
+    expect(sc.removeStaticClient).not.toHaveBeenCalled();
+  };
+
+  it.each(writes)("P0 %s is refused for a non-admin", async (_n, path, fields) => {
+    m("localUser", "findUnique").mockResolvedValue({ id: "lu1", isAdmin: false, isActive: true, user: { deactivatedAt: null } });
+    expect((await post(path, fields, LIST)).res.status).toBe(403);
+    untouched();
+  });
+
+  it.each(writes)("P0 %s is refused without a session", async (_n, path, fields) => {
+    session.mockResolvedValue(null);
+    const res = await fetch(app.baseUrl + path, { method: "POST", ...form(fields) });
+    expect(res.status).toBe(401);
+    untouched();
+  });
+
+  it.each(writes)("P0 %s is refused with a wrong or missing CSRF token", async (_n, path, fields) => {
+    expect((await post(path, fields, LIST, "wrong")).res.status).toBe(403);
+    expect((await fetch(app.baseUrl + path, { method: "POST", ...form(fields) })).status).toBe(403);
+    untouched();
+  });
+
+  it.each(writes)("P0 %s is refused after a stale re-authentication, with a link back", async (_n, path, fields) => {
+    reauth.mockReturnValue(Date.now() - 10 * MIN - 5000);
+    const r = await post(path, fields, LIST);
+    expect(r.res.status).toBe(401);
+    expect(r.text).toContain("/admin/reauth?return=");
+    untouched();
   });
 });
 

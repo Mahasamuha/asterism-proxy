@@ -34,6 +34,7 @@ beforeEach(async () => {
       client_id: CLIENT_ID,
       client_name: "Flow client",
       redirect_uris: [E2E_REDIRECT_URI, "urn:mcp-auth:self-login", "urn:mcp-auth:device-flow"],
+      grant_types: ["authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:device_code"],
       token_endpoint_auth_method: "none",
     },
   });

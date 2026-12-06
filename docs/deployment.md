@@ -324,8 +324,9 @@ set. Create the accounts that may later use the admin UI with
 
 ## Admin UI
 
-`/admin` manages resource servers (approve, per-scope policy, refresh, remove), the
-client denylist and shows the audit log. Everything it does is also possible with
+`/admin` manages resource servers (approve, per-scope policy, refresh, remove),
+registered clients, the client denylist, and shows the audit log. Apart from registered
+clients, which exist only in the UI, everything it does is also possible with
 `asterism-cli`; both write the same `admin_audit_log` rows (actor `user:<id>` or `cli`).
 
 - Who is an admin. An OIDC user whose normalized `groups` claim (after
@@ -366,6 +367,19 @@ client denylist and shows the audit log. Everything it does is also possible wit
   against the version you approved.
 - Servers whose metadata has expired and could not be refreshed are marked STALE,
   with the last fetch error.
+- Registered clients are public OAuth clients (no secret, PKCE required) for apps
+  that cannot publish a CIMD document but accept a manual client ID, such as Lumo
+  Desktop. The UI issues an opaque `static_…` client ID; paste it into the app and leave
+  any client secret blank. They are shown at consent as allowlisted, with no
+  "unverified" warning. An http redirect URI on `localhost`, `127.0.0.1` or `[::1]` matches
+  any port on that host (RFC 8252), so Lumo needs only `http://127.0.0.1:9876/callback`.
+  Redirect URIs must be https or loopback http; custom schemes are refused, since any local app can claim one. URIs are
+  matched exactly, so a non-canonical spelling (such as an upper-case host or a missing `/` path) is refused with the canonical form to enter instead. Registered clients cannot use the device flow.
+  The device authorization endpoint requires every client's metadata `grant_types` to
+  include `urn:ietf:params:oauth:grant-type:device_code`; CIMD documents must declare it.
+  Editing a client's name or redirect URIs leaves its grants alone. Removing it shows a
+  confirmation with the counts, then revokes its grants and refresh tokens; this, not the
+  runtime denylist (which takes only URLs and domains), is how to cut one off.
 - Adding a client to the denylist shows a confirmation page with how many grants and
   refresh tokens it will revoke. Single-label hostnames (such as `com`) are refused,
   since they would match every host under them; this applies to `asterism-cli

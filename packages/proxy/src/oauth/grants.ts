@@ -15,6 +15,7 @@ import { bodyOf, stringField } from "../http-params.js";
 import { isAdmin } from "../admin/auth.js";
 import { renderMessage } from "../pages.js";
 import { limitOauthEndpoint, rowCreationRetryAfter } from "../rate-limit.js";
+import { revokeGrantsWhere } from "./revoke-grants.js";
 
 const log = createLogger("grants");
 
@@ -168,10 +169,7 @@ grantsRouter.post("/grants/:id/revoke", async (req: Request, res: Response) => {
     return;
   }
 
-  await prisma.$transaction([
-    prisma.grant.update({ where: { id: grant.id }, data: { revokedAt: new Date() } }),
-    prisma.refreshToken.updateMany({ where: { grantId: grant.id, revokedAt: null }, data: { revokedAt: new Date() } }),
-  ]);
+  await prisma.$transaction((tx) => revokeGrantsWhere(tx, { id: grant.id }, new Date()));
 
   log.info({ userId, grantId: grant.id, clientId: grant.clientId, resource: grant.resource }, "Grant revoked");
   res.redirect("/grants");

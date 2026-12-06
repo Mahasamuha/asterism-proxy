@@ -181,7 +181,7 @@ describe("POST /oauth/revoke (RFC 7009)", () => {
 describe("POST /grants/:id/revoke", () => {
   // csrfFrom needs a form on the page, so the listing needs at least one grant.
   beforeEach(() => {
-    m("grant", "findMany").mockResolvedValue([{ id: "g-x", clientId: CLIENT_ID, resource: RESOURCE, scopes: ["read"], grantedAt: new Date() }]);
+    m("grant", "findMany").mockResolvedValue([{ id: "g1", clientId: CLIENT_ID, resource: RESOURCE, scopes: ["read"], grantedAt: new Date() }]);
   });
   async function post(id: string, csrf: "valid" | "wrong" | "none" = "valid") {
     const client = cookieClient();
@@ -266,19 +266,21 @@ describe("POST /grants/:id/revoke", () => {
     m("grant", "findUnique").mockResolvedValue(row);
     const r = await post("g1");
     expect(r.status).toBe(404);
-    expect(m("grant", "update")).not.toHaveBeenCalled();
+    expect(m("grant", "updateMany")).not.toHaveBeenCalled();
     expect(m("refreshToken", "updateMany")).not.toHaveBeenCalled();
   });
 
   it("the owner revokes the grant and its refresh tokens in one transaction, then returns to /grants (P0)", async () => {
     m("grant", "findUnique").mockResolvedValue({ id: "g1", userId: "u1", clientId: CLIENT_ID, resource: RESOURCE });
-    m("grant", "update").mockResolvedValue({});
+    m("grant", "updateMany").mockResolvedValue({ count: 1 });
+    m("refreshToken", "updateMany").mockResolvedValue({ count: 1 });
     const r = await post("g1");
+    expect(m("grant", "findMany").mock.calls.at(-1)![0].where).toEqual({ id: "g1", revokedAt: null });
     expect(r.status).toBe(302);
     expect(r.headers.get("location")).toBe("/grants");
-    expect(m("grant", "update").mock.calls[0]![0].where).toEqual({ id: "g1" });
-    expect(m("grant", "update").mock.calls[0]![0].data.revokedAt).toBeInstanceOf(Date);
-    expect(m("refreshToken", "updateMany").mock.calls[0]![0].where).toEqual({ grantId: "g1", revokedAt: null });
+    expect(m("grant", "updateMany").mock.calls[0]![0].where).toEqual({ id: { in: ["g1"] }, revokedAt: null });
+    expect(m("grant", "updateMany").mock.calls[0]![0].data.revokedAt).toBeInstanceOf(Date);
+    expect(m("refreshToken", "updateMany").mock.calls[0]![0].where).toEqual({ grantId: { in: ["g1"] }, revokedAt: null });
     expect(db.$transaction).toHaveBeenCalledTimes(1);
   });
 });
