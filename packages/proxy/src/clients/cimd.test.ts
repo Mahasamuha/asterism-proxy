@@ -22,8 +22,14 @@ vi.mock("./trust-policy.js", () => ({ isDenylisted: h.isDenylisted, assignTrustL
 import { Prisma } from "../generated/prisma/client.js";
 import {
   cacheLifetimeMs,
+  clientDeclaresGrantType,
+  clientNameProblem,
+  DEFAULT_GRANT_TYPES,
+  DEVICE_GRANT_TYPE,
+  isHttpsOrLoopbackRedirectUri,
   computeExpiresAt,
   CimdValidationError,
+  isAllowedRedirectUri,
   isCanonicalClientIdUrl,
   isRegisteredRedirectUri,
   resolveClient,
@@ -192,6 +198,72 @@ describe("validateDocument", () => {
     expect(bad({ token_endpoint_auth_method: "client_secret_basic" })).toThrow(/token_endpoint_auth_method/);
     // jwks_uri is ignored (not kept) for public clients
     expect(doc({ jwks_uri: "https://a.com/jwks" }).jwks_uri).toBeUndefined();
+  });
+});
+
+describe("clientNameProblem", () => {
+  it("accepts an ordinary name and one at the 200 character cap", () => {
+    expect(clientNameProblem("Proton Lumo")).toBeNull();
+    expect(clientNameProblem("x".repeat(200))).toBeNull();
+  });
+
+  it.each(["", "   ", "x".repeat(201), "a\u202Eb", "a\nb", "a\u200Bb"])("rejects %j", (name) => {
+    expect(clientNameProblem(name)).toEqual(expect.any(String));
+  });
+
+  it("interpolates the label into every message", () => {
+    expect(clientNameProblem("", "The client name")).toMatch(/^The client name is required/);
+    expect(clientNameProblem("a\u202Eb", "The client name")).toMatch(/^The client name must not contain/);
+    expect(clientNameProblem("")).toMatch(/^client_name is required/);
+  });
+
+  it("validateDocument reports the same message", () => {
+    const message = clientNameProblem("");
+    expect(bad({ client_name: "" })).toThrow(message!);
+    expect(bad({ client_name: "a\u202Eb" })).toThrow(clientNameProblem("a\u202Eb")!);
+  });
+});
+
+describe("isAllowedRedirectUri", () => {
+  it.each(["https://app.example.com/cb", "http://127.0.0.1:9876/callback", "http://localhost/cb", "http://[::1]:1/cb", "com.example.app:/cb"])("allows %s", (uri) => {
+    expect(isAllowedRedirectUri(uri)).toBe(true);
+  });
+
+  it.each(["http://example.com/cb", "javascript:alert(1)", "https://a.example/cb#frag", "https://a.example/cb#", "not a url", 5])("rejects %j", (uri) => {
+    expect(isAllowedRedirectUri(uri)).toBe(false);
+  });
+});
+
+describe("redirect URIs /oauth/authorize would refuse", () => {
+  const refused = ["urn:mcp-auth:self-login", "https://u@h.example/cb", "http://user:pw@127.0.0.1/cb", "https://h.example/a/../cb", "https://h.example/a/%2e%2E/cb", "https://h.example/a%2f..%2fcb"];
+
+  it.each(refused)("isAllowedRedirectUri rejects %s", (uri) => {
+    expect(isAllowedRedirectUri(uri)).toBe(false);
+  });
+
+  it("validateDocument drops them and fails when nothing else is left", () => {
+    expect(doc({ redirect_uris: [...refused, "https://ok.example/cb"] }).redirect_uris).toEqual(["https://ok.example/cb"]);
+    expect(bad({ redirect_uris: refused })).toThrow(/none of the redirect_uris are allowed/);
+  });
+});
+
+describe("isHttpsOrLoopbackRedirectUri", () => {
+  it.each(["https://app.example.com/cb", "http://127.0.0.1:9876/callback", "http://localhost/cb", "http://[::1]:1/cb"])("allows %s", (uri) => {
+    expect(isHttpsOrLoopbackRedirectUri(uri)).toBe(true);
+  });
+
+  it.each(["com.example.app:/cb", "http://example.com/cb", "urn:mcp-auth:x", "https://u@h.example/cb", "https://h.example/a/../cb", 5])("rejects %j", (uri) => {
+    expect(isHttpsOrLoopbackRedirectUri(uri)).toBe(false);
+  });
+});
+
+describe("clientDeclaresGrantType", () => {
+  const withMeta = (metadata: unknown) => ({ metadata }) as never;
+  it("is true only when the metadata lists the grant", () => {
+    expect(clientDeclaresGrantType(withMeta({ grant_types: ["authorization_code", DEVICE_GRANT_TYPE] }), DEVICE_GRANT_TYPE)).toBe(true);
+    expect(clientDeclaresGrantType(withMeta({ grant_types: [...DEFAULT_GRANT_TYPES] }), DEVICE_GRANT_TYPE)).toBe(false);
+    expect(clientDeclaresGrantType(withMeta({}), DEVICE_GRANT_TYPE)).toBe(false);
+    expect(clientDeclaresGrantType(withMeta(null), DEVICE_GRANT_TYPE)).toBe(false);
   });
 });
 

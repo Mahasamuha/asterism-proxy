@@ -6,7 +6,7 @@ import {
 
 vi.mock("../db.js", async () => ({ prisma: (await import("../test-helpers/oauth-harness.js")).createPrismaMock() }));
 vi.mock("../resource-registry.js", async () => (await import("../test-helpers/oauth-harness.js")).fakeResourceRegistry());
-vi.mock("../clients/cimd.js", () => ({ resolveClient: vi.fn() }));
+vi.mock("../clients/cimd.js", async (importOriginal) => ({ ...(await importOriginal<typeof import("../clients/cimd.js")>()), resolveClient: vi.fn() }));
 vi.mock("./client-assertion.js", () => ({ authenticateConfidentialClient: vi.fn() }));
 vi.mock("../crypto/access-token.js", () => ({ mintAccessToken: vi.fn(), UnregisteredResourceError: class UnregisteredResourceError extends Error {} }));
 vi.mock("../identity/upstream-refresh.js", () => ({ recheckUpstream: vi.fn() }));
@@ -703,6 +703,16 @@ describe("device_code grant", () => {
     arrangeDevice();
     resolve.mockResolvedValue(null);
     expect((await token(deviceFields())).json["error"]).toBe("invalid_client");
+  });
+
+  it("a client that no longer declares the device grant -> unauthorized_client, code left unclaimed", async () => {
+    arrangeDevice();
+    resolve.mockResolvedValue(clientRow({ metadata: { grant_types: ["authorization_code", "refresh_token"] } }) as never);
+    const r = await token(deviceFields());
+    expect(r.status).toBe(400);
+    expect(r.json["error"]).toBe("unauthorized_client");
+    expect(m("deviceCode", "updateMany")).not.toHaveBeenCalled();
+    expect(m("refreshToken", "create")).not.toHaveBeenCalled();
   });
 
   it("approved: claims the code, issues tokens and returns offline_access refresh only when requested", async () => {

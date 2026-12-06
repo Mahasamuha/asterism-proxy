@@ -7,6 +7,8 @@
 // transaction. Every change writes an AdminAuditLog row in that transaction.
 import { domainToASCII } from "node:url";
 import { prisma } from "../db.js";
+import { writeAudit } from "../admin/audit.js";
+import { revokeGrantsWhere } from "../oauth/revoke-grants.js";
 import { isCanonicalClientIdUrl } from "./cimd.js";
 import type { DenyKind, DeniedClient } from "../generated/prisma/client.js";
 
@@ -125,25 +127,17 @@ export async function addDenial(raw: string, reason: string | undefined, actor: 
       create: { kind, value: v, reason: reason ?? null },
     });
 
-    // Same two writes as POST /grants/:id/revoke in oauth/grants.ts. Domain
-    // matching is done in code: client ids are URLs, and a host/subdomain
+    // Domain matching is done in code: client ids are URLs, and a host/subdomain
     // test is not expressible as a plain column comparison.
     const live = await tx.grant.findMany({ where: { revokedAt: null }, select: { id: true, clientId: true } });
     const ids = live.filter((g) => matches(kind, v, g.clientId)).map((g) => g.id);
-    let counts = { grants: 0, tokens: 0 };
-    if (ids.length > 0) {
-      const g = await tx.grant.updateMany({ where: { id: { in: ids }, revokedAt: null }, data: { revokedAt: now } });
-      const t = await tx.refreshToken.updateMany({ where: { grantId: { in: ids }, revokedAt: null }, data: { revokedAt: now } });
-      counts = { grants: g.count, tokens: t.count };
-    }
-    await tx.adminAuditLog.create({
-      data: {
-        actor,
-        action: "denylist.add",
-        target: `${kind}:${v}`,
-        ...(before ? { before: { reason: before.reason } } : {}),
-        after: { reason: after.reason, grantsRevoked: counts.grants, tokensRevoked: counts.tokens },
-      },
+    const counts = await revokeGrantsWhere(tx, { id: { in: ids } }, now);
+    await writeAudit(tx, {
+      actor,
+      action: "denylist.add",
+      target: `${kind}:${v}`,
+      ...(before ? { before: { reason: before.reason } } : {}),
+      after: { reason: after.reason, grantsRevoked: counts.grants, tokensRevoked: counts.tokens },
     });
     return counts;
   });
@@ -159,7 +153,7 @@ export async function removeDenial(raw: string, actor: string): Promise<{ kind: 
     const before = await tx.deniedClient.findUnique({ where: { kind_value: { kind, value: v } } });
     if (!before) return false;
     await tx.deniedClient.delete({ where: { id: before.id } });
-    await tx.adminAuditLog.create({ data: { actor, action: "denylist.remove", target: `${kind}:${v}`, before: { reason: before.reason } } });
+    await writeAudit(tx, { actor, action: "denylist.remove", target: `${kind}:${v}`, before: { reason: before.reason } });
     return true;
   });
   return { kind, value: v, removed };

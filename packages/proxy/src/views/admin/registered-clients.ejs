@@ -1,0 +1,32 @@
+<%- include('_head', { title: 'Registered clients', nav: 'registered' }) %>
+    <p class="muted">Clients that cannot publish a metadata document are registered here by hand. They are public clients: no client secret, and PKCE is required. Each can only redirect to the URIs listed for it (an http loopback URI matches any port). Redirect URIs must be https, or http on localhost, 127.0.0.1 or [::1].</p>
+    <form method="POST" action="/admin/registered-clients/create" class="card">
+      <input type="hidden" name="csrf_token" value="<%= csrfToken %>">
+      <label for="client_name">Client name</label>
+      <input id="client_name" name="client_name" type="text" value="<%= form.clientName %>" required maxlength="200">
+      <label for="redirect_uris">Redirect URIs (one per line)</label>
+      <textarea id="redirect_uris" name="redirect_uris" rows="3" required><%= form.redirectUris %></textarea>
+      <div class="actions"><button type="submit">register</button></div>
+    </form>
+    <% if (clients.length === 0) { %>
+    <%- include('../partials/empty', { title: 'No clients are registered', text: 'Register one above.' }) %>
+    <% } else { %>
+    <div class="table-wrap">
+    <table>
+      <thead><tr><th>Name</th><th>Client id</th><th>Redirect URIs</th><th>Created</th><th>Last seen</th><th>Live grants</th></tr></thead>
+      <tbody>
+        <% clients.forEach(function (c) { %>
+        <tr>
+          <td><a href="/admin/registered-clients/<%= encodeURIComponent(c.clientId) %>"><%= c.clientName %></a></td>
+          <td><code><%= c.clientId %></code></td>
+          <td><% c.redirectUris.forEach(function (u) { %><code><%= u %></code><br><% }); %></td>
+          <td><%= c.createdAt.toISOString() %></td>
+          <td><%= c.lastSeenAt.toISOString() %></td>
+          <td><%= c.liveGrants %></td>
+        </tr>
+        <% }); %>
+      </tbody>
+    </table>
+    </div>
+    <% } %>
+<%- include('_foot') %>

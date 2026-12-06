@@ -4,7 +4,7 @@ import { CLIENT_ID, RESOURCE, clientRow, createPrismaMock, getPath, postEmpty, p
 
 vi.mock("../db.js", async () => ({ prisma: (await import("../test-helpers/oauth-harness.js")).createPrismaMock() }));
 vi.mock("../resource-registry.js", async () => (await import("../test-helpers/oauth-harness.js")).fakeResourceRegistry());
-vi.mock("../clients/cimd.js", () => ({ resolveClient: vi.fn() }));
+vi.mock("../clients/cimd.js", async (importOriginal) => ({ ...(await importOriginal<typeof import("../clients/cimd.js")>()), resolveClient: vi.fn() }));
 vi.mock("../identity/oidc.js", () => ({ startUpstreamAuth: vi.fn(), getUpstreamAuthorizationEndpoint: vi.fn() }));
 
 import { prisma } from "../db.js";
@@ -75,6 +75,25 @@ async function enterCode(ip: string, userCode: string | string[], client: Cookie
 const requestCode = (fields: Record<string, string | string[]>) => postForm(app.baseUrl, "/oauth/device/code", fields);
 
 describe("POST /oauth/device/code", () => {
+  it("a client that does not declare the device grant -> 400 unauthorized_client, nothing stored", async () => {
+    resolve.mockResolvedValue(clientRow({ metadata: { grant_types: ["authorization_code", "refresh_token"] } }) as never);
+    const r = await requestCode({ client_id: CLIENT_ID, resource: RESOURCE, scope: "read" });
+    expect(r.status).toBe(400);
+    expect(r.json["error"]).toBe("unauthorized_client");
+    expect(m("deviceCode", "create")).not.toHaveBeenCalled();
+  });
+
+  it("a client with no grant_types at all is refused too", async () => {
+    resolve.mockResolvedValue(clientRow({ metadata: { grant_types: undefined } }) as never);
+    expect((await requestCode({ client_id: CLIENT_ID, resource: RESOURCE })).json["error"]).toBe("unauthorized_client");
+  });
+
+  it("a client that declares the device grant gets a code", async () => {
+    const r = await requestCode({ client_id: CLIENT_ID, resource: RESOURCE, scope: "read" });
+    expect(r.status).toBe(200);
+    expect(m("deviceCode", "create")).toHaveBeenCalled();
+  });
+
   it("issues a code: response shape, no-store, hashed storage (P1)", async () => {
     const r = await requestCode({ client_id: CLIENT_ID, resource: RESOURCE, scope: "read offline_access" });
     expect(r.status).toBe(200);

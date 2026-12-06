@@ -4,7 +4,7 @@ import { Router, Request, Response } from "express";
 import { prisma } from "../db.js";
 import { config } from "../config.js";
 import { createLogger } from "../logger.js";
-import { isRegisteredRedirectUri, resolveClient } from "../clients/cimd.js";
+import { hasAmbiguousRedirectForm, hasReservedRedirectPrefix, isRegisteredRedirectUri, resolveClient } from "../clients/cimd.js";
 import { isRegisteredResource, lookupResourceServer } from "../resource-registry.js";
 import { startUpstreamAuth } from "../identity/oidc.js";
 import { requestsFreshSignIn } from "./fresh-sign-in.js";
@@ -21,18 +21,6 @@ const CODE_CHALLENGE_PATTERN = /^[A-Za-z0-9_-]{43,128}$/;
 
 function renderErrorPage(res: Response, message: string, status = 400): void {
   renderMessage(res, status, { status: "error", heading: "Authorization failed", text: message });
-}
-
-/** Forms a requested redirect_uri must not take, judged on the raw string
- * because URL parsing hides both: userinfo ("http://evil@127.0.0.1/cb" looks
- * like one host and is another to a human), and dot-segments, which URL
- * normalisation silently collapses so "/x/../cb" would match a registered
- * "/cb" (also encoded as %2e, with encoded or backslash separators). */
-function hasAmbiguousRedirectForm(uri: string): boolean {
-  const authority = /^[a-z][a-z0-9+.-]*:\/\/([^/?#\\]*)/i.exec(uri)?.[1];
-  if (authority !== undefined && authority.includes("@")) return true;
-  const path = uri.replace(/[?#].*$/s, "").replace(/%2e/gi, ".").replace(/%(?:2f|5c)/gi, "/");
-  return path.split(/[/\\]/).some((segment) => segment === "." || segment === "..");
 }
 
 function singleQueryValue(value: unknown): string | undefined {
@@ -76,7 +64,7 @@ authorizeRouter.get("/oauth/authorize", async (req: Request, res: Response) => {
   // device) store in AuthorizationRequest.redirectUri. Flow type is decided from
   // the flowType column, not this value, but a client has no business registering
   // one either, so refuse it outright (defence in depth).
-  if (redirectUri?.startsWith("urn:mcp-auth:")) {
+  if (redirectUri !== undefined && hasReservedRedirectPrefix(redirectUri)) {
     log.warn({ clientId, redirectUri }, "Authorization request with a reserved redirect_uri");
     renderErrorPage(res, "redirect_uri is missing or not registered for this client.");
     return;

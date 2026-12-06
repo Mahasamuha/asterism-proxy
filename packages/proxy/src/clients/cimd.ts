@@ -32,32 +32,80 @@ const CLIENT_NAME_MAX_LENGTH = 200;
 // separator characters could hide or reorder what it appears to say.
 const UNSAFE_TEXT = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
 
+export const DEVICE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code";
+
 // Grant types this server can actually issue; anything else in a document is
 // meaningless here and is dropped.
 const SUPPORTED_GRANT_TYPES: readonly string[] = [
   "authorization_code",
   "refresh_token",
-  "urn:ietf:params:oauth:grant-type:device_code",
+  DEVICE_GRANT_TYPE,
 ];
-const DEFAULT_GRANT_TYPES = ["authorization_code", "refresh_token"];
+
+/** Whether the client's stored metadata declares the grant type. */
+export function clientDeclaresGrantType(client: OauthClient, grantType: string): boolean {
+  const grantTypes = (client.metadata as { grant_types?: unknown } | null)?.grant_types;
+  return Array.isArray(grantTypes) && grantTypes.includes(grantType);
+}
+
+export const DEFAULT_GRANT_TYPES: readonly string[] = ["authorization_code", "refresh_token"];
 
 // Schemes that must never appear as a redirect target. A registered
 // javascript:/vbscript:/data:/blob:/file: URI would still be handed back to the
 // browser as a redirect on authorize.
 const FORBIDDEN_REDIRECT_SCHEMES = new Set(["javascript:", "vbscript:", "data:", "blob:", "file:"]);
 
+/**
+ * The one rule set for a client's display name, shared by CIMD documents and
+ * operator-registered clients: non-empty after trimming, at most 200 characters
+ * after trimming, and no control, format or line-separator characters. Returns
+ * a message describing the first problem, or null when the name is acceptable.
+ */
+export function clientNameProblem(name: string, label = "client_name"): string | null {
+  const trimmed = name.trim();
+  if (trimmed === "" || trimmed.length > CLIENT_NAME_MAX_LENGTH) {
+    return `${label} is required and must be a non-empty string of at most ${CLIENT_NAME_MAX_LENGTH} characters`;
+  }
+  if (UNSAFE_TEXT.test(name)) return `${label} must not contain control, format or line-separator characters`;
+  return null;
+}
+
 function isLoopbackHost(hostname: string): boolean {
   return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]";
 }
 
+/** Prefix of the inert placeholder redirect URIs internal flows (self-login,
+ * device) store in AuthorizationRequest.redirectUri. No client may use one. */
+const RESERVED_REDIRECT_PREFIX = "urn:mcp-auth:";
+
+export function hasReservedRedirectPrefix(uri: string): boolean {
+  return uri.startsWith(RESERVED_REDIRECT_PREFIX);
+}
+
+/** Forms a redirect_uri must not take, judged on the raw string because URL
+ * parsing hides both: userinfo ("http://evil@127.0.0.1/cb" looks like one host
+ * and is another to a human), and dot-segments, which URL normalisation
+ * silently collapses so "/x/../cb" would match a registered "/cb" (also
+ * encoded as %2e, with encoded or backslash separators). */
+export function hasAmbiguousRedirectForm(uri: string): boolean {
+  const authority = /^[a-z][a-z0-9+.-]*:\/\/([^/?#\\]*)/i.exec(uri)?.[1];
+  if (authority !== undefined && authority.includes("@")) return true;
+  const path = uri.replace(/[?#].*$/s, "").replace(/%2e/gi, ".").replace(/%(?:2f|5c)/gi, "/");
+  return path.split(/[/\\]/).some((segment) => segment === "." || segment === "..");
+}
+
 /**
- * Whether a document's redirect URI may be registered: it must parse, carry no
- * fragment (RFC 6749 §3.1.2), not use a script/data/blob/file scheme, and use http
- * only on loopback. https and custom (native-app) schemes are allowed. Entries
- * that fail are dropped by validateDocument, not fatal to the document.
+ * Whether a redirect URI may be registered, for a CIMD document (validateDocument
+ * drops entries that fail) or an operator-registered static client (which layers
+ * a stricter check on top). It must parse, carry no fragment (RFC 6749 §3.1.2),
+ * not use a script/data/blob/file scheme, use http only on loopback, and not be
+ * a form /oauth/authorize refuses outright (reserved "urn:mcp-auth:" prefix,
+ * userinfo, dot-segments), since such a URI could never be used to sign in.
+ * https and custom (native-app) schemes are allowed.
  */
-function isAllowedRedirectUri(uri: unknown): uri is string {
+export function isAllowedRedirectUri(uri: unknown): uri is string {
   if (typeof uri !== "string") return false;
+  if (hasReservedRedirectPrefix(uri) || hasAmbiguousRedirectForm(uri)) return false;
   let parsed: URL;
   try {
     parsed = new URL(uri);
@@ -69,6 +117,17 @@ function isAllowedRedirectUri(uri: unknown): uri is string {
   if (FORBIDDEN_REDIRECT_SCHEMES.has(parsed.protocol)) return false;
   if (parsed.protocol === "http:") return isLoopbackHost(parsed.hostname);
   return true;
+}
+
+/**
+ * Stricter than isAllowedRedirectUri, for operator-registered clients: https, or
+ * http on a loopback host. No custom schemes: any local app can claim one, and a
+ * static client is allowlisted, so consent shows no "unverified" warning.
+ */
+export function isHttpsOrLoopbackRedirectUri(uri: unknown): uri is string {
+  if (!isAllowedRedirectUri(uri)) return false;
+  const protocol = new URL(uri).protocol;
+  return protocol === "https:" || protocol === "http:";
 }
 
 /**
@@ -165,12 +224,11 @@ export function validateDocument(fetchedFromUrl: string, raw: unknown): ClientMe
   }
 
   const clientName = doc["client_name"];
-  if (typeof clientName !== "string" || clientName.trim() === "" || clientName.trim().length > CLIENT_NAME_MAX_LENGTH) {
-    throw new CimdValidationError(`client_name is required and must be a non-empty string of at most ${CLIENT_NAME_MAX_LENGTH} characters`);
+  if (typeof clientName !== "string") {
+    throw new CimdValidationError(clientNameProblem("") ?? "client_name is required");
   }
-  if (UNSAFE_TEXT.test(clientName)) {
-    throw new CimdValidationError("client_name must not contain control, format or line-separator characters");
-  }
+  const nameProblem = clientNameProblem(clientName);
+  if (nameProblem !== null) throw new CimdValidationError(nameProblem);
 
   // A CIMD client is public or private_key_jwt; a shared secret in a public
   // document is never valid.
@@ -201,7 +259,7 @@ export function validateDocument(fetchedFromUrl: string, raw: unknown): ClientMe
   // Unsupported grant types are dropped; absent means the default pair.
   const grantTypes =
     grantTypesField === undefined
-      ? DEFAULT_GRANT_TYPES
+      ? [...DEFAULT_GRANT_TYPES]
       : Array.isArray(grantTypesField)
         ? grantTypesField.filter((g): g is string => typeof g === "string" && SUPPORTED_GRANT_TYPES.includes(g))
         : null;
@@ -269,8 +327,8 @@ export function cacheLifetimeMs(cacheControl: string | string[] | undefined): nu
 
 /**
  * Expiry for a fetched document, from cacheLifetimeMs. A zero lifetime returns
- * "now" rather than skipping the upsert. expiresAt is NULL only for DCR rows
- * (never expire), so it can't mean "uncached" here, and resolveClient's cache
+ * "now" rather than skipping the upsert. expiresAt is NULL only for DCR and static
+ * rows (never expire), so it can't mean "uncached" here, and resolveClient's cache
  * check is a strict `expiresAt > now`, so a row expiring now is never served
  * from cache. Still upserting keeps the one code path that returns a real
  * OauthClient (and its trust level) and overwrites any stale row; the cleanup
@@ -289,9 +347,10 @@ export function computeExpiresAt(headers: IncomingHttpHeaders): Date {
  *      lastSeenAt bump already writes the row) so an allowlist change takes
  *      effect immediately rather than waiting for the cache to expire.
  *   2. Anything that isn't a canonical https CIMD URL (see
- *      isCanonicalClientIdUrl) is DCR-only — no CIMD fetch is attempted, and
- *      step 1 already covers a client that's actually registered (T10's
- *      /oauth/register is what creates that row).
+ *      isCanonicalClientIdUrl) is DCR- or static-only — no CIMD fetch is
+ *      attempted, and step 1 already covers a client that's actually
+ *      registered (T10's /oauth/register or the admin static-client form
+ *      creates that row).
  *   3. Fetch + validate the document via the SSRF-safe fetcher (T8), with no
  *      redirects and a 5 KB cap.
  *   4. Assign a trust level (T11) and upsert with an expiry derived from

@@ -20,6 +20,8 @@
 import readline from "node:readline";
 import { Writable } from "node:stream";
 import { prisma } from "../db.js";
+import { writeAudit } from "../admin/audit.js";
+import { revokeGrantsWhere } from "../oauth/revoke-grants.js";
 import { createLocalUser, normalizeUsername } from "../identity/local-accounts.js";
 import { passwordProblem } from "../identity/password-policy.js";
 
@@ -98,18 +100,20 @@ async function deactivate(rawUsername: string): Promise<void> {
     await tx.localUser.update({ where: { username }, data: { isActive: false } });
     // Bump both epochs so session and device cookies issued before this stay dead even if the account is reactivated.
     await tx.user.update({ where: { id: row.userId }, data: { sessionEpoch: { increment: 1 }, deviceEpoch: { increment: 1 } } });
-    const g = await tx.grant.updateMany({ where: { userId: row.userId, revokedAt: null }, data: { revokedAt: now } });
-    const t = await tx.refreshToken.updateMany({ where: { userId: row.userId, revokedAt: null }, data: { revokedAt: now } });
-    await tx.adminAuditLog.create({
-      data: {
-        actor: "cli",
-        action: "local-user.deactivate",
-        target: username,
-        before: { isActive: row.isActive },
-        after: { isActive: false, grantsRevoked: g.count, refreshTokensRevoked: t.count },
-      },
+    const g = await revokeGrantsWhere(tx, { userId: row.userId }, now);
+    // Live tokens whose grant was already revoked (or that match no grant) are
+    // not reached by the grant-based revoke; the old code revoked every live
+    // token of the user, so keep doing that.
+    const strays = await tx.refreshToken.updateMany({ where: { userId: row.userId, revokedAt: null }, data: { revokedAt: now } });
+    const counts = { grants: g.grants, tokens: g.tokens + strays.count };
+    await writeAudit(tx, {
+      actor: "cli",
+      action: "local-user.deactivate",
+      target: username,
+      before: { isActive: row.isActive },
+      after: { isActive: false, grantsRevoked: counts.grants, refreshTokensRevoked: counts.tokens },
     });
-    return { grants: g.count, tokens: t.count };
+    return counts;
   });
   if (!result) throw new Error(`No local user "${username}"`);
   console.log(`Deactivated ${username}; existing sessions are rejected immediately.`);
@@ -125,9 +129,7 @@ async function setAdmin(rawUsername: string, flag: string): Promise<void> {
     const row = await tx.localUser.findUnique({ where: { username }, select: { isAdmin: true } });
     if (!row) throw new Error(`No local user "${username}"`);
     await tx.localUser.update({ where: { username }, data: { isAdmin } });
-    await tx.adminAuditLog.create({
-      data: { actor: "cli", action: "local-user.set-admin", target: username, before: { isAdmin: row.isAdmin }, after: { isAdmin } },
-    });
+    await writeAudit(tx, { actor: "cli", action: "local-user.set-admin", target: username, before: { isAdmin: row.isAdmin }, after: { isAdmin } });
   });
   console.log(`${username} is ${isAdmin ? "now" : "no longer"} an administrator.`);
 }

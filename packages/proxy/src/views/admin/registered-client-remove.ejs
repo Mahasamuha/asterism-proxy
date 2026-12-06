@@ -1,0 +1,13 @@
+<%- include('_head', { title: 'Remove ' + p.client.clientName, nav: 'registered' }) %>
+    <div class="card">
+      <p>Remove <strong><%= p.client.clientName %></strong> (<code><%= p.client.clientId %></code>)?</p>
+      <p>This will revoke <strong><%= p.grantsToRevoke %></strong> grant(s) and <strong><%= p.tokensToRevoke %></strong> refresh token(s). Registering the client again issues a new client id and does not bring them back. Access tokens already issued stay valid until they expire (at most 15 minutes).</p>
+      <form method="POST" action="/admin/registered-clients/<%= encodeURIComponent(p.client.clientId) %>/remove">
+        <input type="hidden" name="csrf_token" value="<%= csrfToken %>">
+        <div class="actions">
+          <button type="submit" class="danger">yes, remove it</button>
+          <a class="ghost" href="/admin/registered-clients/<%= encodeURIComponent(p.client.clientId) %>">cancel</a>
+        </div>
+      </form>
+    </div>
+<%- include('_foot') %>

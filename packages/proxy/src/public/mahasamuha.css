@@ -235,7 +235,7 @@ pre { margin: 0; white-space: pre-wrap; word-break: break-word; background: var(
 form { margin: 0; }
 label { display: block; margin: 16px 0 6px; font-size: 13px; font-weight: 500; color: var(--text-heading); }
 label:first-of-type { margin-top: 0; }
-input[type="text"], input[type="password"] {
+input[type="text"], input[type="password"], textarea {
   width: 100%;
   max-width: 560px;
   padding: 9px 12px;
@@ -248,6 +248,7 @@ input[type="text"], input[type="password"] {
   border-radius: 8px;
 }
 input::placeholder { color: var(--text-muted); }
+textarea { display: block; resize: vertical; font-family: var(--ms-font-mono); font-size: 13px; }
 input[aria-invalid="true"] { border-color: var(--error-solid); box-shadow: 0 0 0 1px var(--error-solid) inset; }
 .help { margin: 6px 0 0; font-size: 12px; line-height: 1.45; color: var(--text-muted); }
 

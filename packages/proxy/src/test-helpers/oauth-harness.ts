@@ -195,7 +195,7 @@ export function clientRow(over: { clientId?: string; metadata?: Record<string, u
   return {
     clientId,
     source: "cimd",
-    metadata: { client_id: clientId, client_name: "Test client", redirect_uris: [REDIRECT_URI], token_endpoint_auth_method: "none", ...over.metadata },
+    metadata: { client_id: clientId, client_name: "Test client", redirect_uris: [REDIRECT_URI], grant_types: ["authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:device_code"], token_endpoint_auth_method: "none", ...over.metadata },
     trustLevel: over.trustLevel ?? "unverified",
     fetchedAt: new Date(),
     expiresAt: new Date(Date.now() + 3_600_000),

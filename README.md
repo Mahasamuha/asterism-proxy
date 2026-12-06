@@ -29,11 +29,12 @@ It was extracted from the authorization server in [Constellation](https://github
   - The cache respects `Cache-Control`.
   - A trust policy marks clients as allowlisted, domain-verified or unverified.
   - A denylist lives in config and the database, and the database part can be changed at runtime.
+  - Apps without CIMD that accept a manual client ID (e.g. Lumo Desktop) are registered by hand in the admin UI as public clients. Their redirect URIs must be https or loopback http.
 - **One audience per token** (RFC 8707). `resource` is required, and every token's `aud` names a single MCP server. Refresh tokens can't switch resources.
 - **Grants and flows.**
   - Authorization code with mandatory S256 PKCE.
   - Refresh-token rotation with reuse detection.
-  - The device authorization grant.
+  - The device authorization grant. Every client's metadata `grant_types` must include `urn:ietf:params:oauth:grant-type:device_code` to use it (CIMD documents must declare it); registered clients cannot use it.
   - `private_key_jwt` client authentication.
   - Consent per (user, client, resource).
   - Revocation through `/grants` and RFC 7009.

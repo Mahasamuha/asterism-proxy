@@ -10,6 +10,17 @@ import { bodyOf, stringField } from "../http-params.js";
 import { createIpRateLimiter, rowCreationRetryAfter } from "../rate-limit.js";
 import { addDenial, checkReason, DenylistError, listDenials, previewDenial, removeDenial } from "../clients/denylist.js";
 import {
+  createStaticClient,
+  findStaticClient,
+  listStaticClients,
+  parseRedirectUris,
+  previewStaticClientRemoval,
+  removeStaticClient,
+  StaticClientError,
+  updateStaticClient,
+  type StaticClient,
+} from "../clients/static-clients.js";
+import {
   acceptPendingMetadata,
   approveResourceServer,
   findResourceServerById,
@@ -49,6 +60,10 @@ const NOTICES: Record<string, string> = {
   refreshed: "Metadata refreshed.",
   accepted: "Pending changes accepted.",
   removed: "Server removed.",
+  created: "Client registered.",
+  "client-saved": "Client saved. Existing grants were not changed.",
+  "client-removed":
+    "Client removed. Its grants and refresh tokens were revoked; access tokens already issued stay valid until they expire (at most 15 minutes). The counts are in the audit log.",
 };
 
 // ---------------------------------------------------------------------------
@@ -429,6 +444,116 @@ adminRouter.get("/admin/audit", async (req, res) => {
     after: r.after === null ? null : JSON.stringify(r.after, null, 2),
   }));
   render(res, "audit", { entries, page, hasNext: rows.length > PAGE_SIZE });
+});
+
+// ---------------------------------------------------------------------------
+// Registered (static) clients
+// ---------------------------------------------------------------------------
+
+interface ClientForm {
+  clientName: string;
+  redirectUris: string;
+}
+
+const EMPTY_CLIENT_FORM: ClientForm = { clientName: "", redirectUris: "" };
+
+/** What the admin submitted, untrimmed and uncapped, for echoing back into the form. */
+function submittedFormOf(body: Record<string, unknown>): ClientForm {
+  return { clientName: stringField(body, "client_name") ?? "", redirectUris: stringField(body, "redirect_uris") ?? "" };
+}
+
+/** The capped values handed to the service. Throws FieldTooLongError. */
+function clientInputOf(body: Record<string, unknown>): { clientName: string; redirectUris: string[] } {
+  return { clientName: field(body, "client_name"), redirectUris: parseRedirectUris(field(body, "redirect_uris")) };
+}
+
+async function renderRegisteredClients(res: Response, extra: { error?: string | null; notice?: string | null; form?: ClientForm }, status = 200): Promise<void> {
+  render(res, "registered-clients", { clients: await listStaticClients(), form: EMPTY_CLIENT_FORM, ...extra }, status);
+}
+
+function renderRegisteredClient(res: Response, client: StaticClient, extra: { error?: string | null; notice?: string | null; form?: ClientForm }, status = 200): void {
+  render(res, "registered-client", { c: client, form: { clientName: client.clientName, redirectUris: client.redirectUris.join("\n") }, ...extra }, status);
+}
+
+/** Loads the registered client named by the URL, or answers 404. */
+async function staticClientOr404(req: Request, res: Response): Promise<StaticClient | null> {
+  const id = idParam(req);
+  const client = id === null ? null : await findStaticClient(id);
+  if (!client) {
+    notFound(res);
+    return null;
+  }
+  return client;
+}
+
+adminRouter.get("/admin/registered-clients", async (req, res) => {
+  if (!(await requireAdminPage(req, res))) return;
+  await renderRegisteredClients(res, { notice: noticeOf(req) });
+});
+
+adminRouter.post("/admin/registered-clients/create", async (req, res) => {
+  const admin = await requireAdminWrite(req, res, "/admin/registered-clients");
+  if (!admin) return;
+  const body = bodyOf(req);
+  try {
+    const client = await createStaticClient(clientInputOf(body), admin.actor);
+    res.redirect(`/admin/registered-clients/${encodeURIComponent(client.clientId)}?notice=created`);
+  } catch (err) {
+    if (!(err instanceof StaticClientError || err instanceof FieldTooLongError)) throw err;
+    await renderRegisteredClients(res, { error: err.message, form: submittedFormOf(body) }, 400);
+  }
+});
+
+adminRouter.get("/admin/registered-clients/:id", async (req, res) => {
+  if (!(await requireAdminPage(req, res))) return;
+  const client = await staticClientOr404(req, res);
+  if (client) renderRegisteredClient(res, client, { notice: noticeOf(req) });
+});
+
+adminRouter.post("/admin/registered-clients/:id/update", async (req, res) => {
+  const id = idParam(req);
+  const back = id === null ? "/admin/registered-clients" : `/admin/registered-clients/${id}`;
+  const admin = await requireAdminWrite(req, res, back);
+  if (!admin) return;
+  if (id === null) return notFound(res);
+  const body = bodyOf(req);
+  try {
+    await updateStaticClient(id, clientInputOf(body), admin.actor);
+    res.redirect(`${back}?notice=client-saved`);
+  } catch (err) {
+    if (!(err instanceof StaticClientError || err instanceof FieldTooLongError)) throw err;
+    // Re-render with the client's current details and what the admin submitted.
+    const client = await findStaticClient(id);
+    if (!client) return notFound(res);
+    renderRegisteredClient(res, client, { error: err.message, form: submittedFormOf(body) }, 400);
+  }
+});
+
+adminRouter.get("/admin/registered-clients/:id/remove", async (req, res) => {
+  if (!(await requireAdminPage(req, res))) return;
+  const id = idParam(req);
+  if (id === null) return notFound(res);
+  try {
+    render(res, "registered-client-remove", { p: await previewStaticClientRemoval(id) });
+  } catch (err) {
+    if (!(err instanceof StaticClientError)) throw err;
+    notFound(res);
+  }
+});
+
+adminRouter.post("/admin/registered-clients/:id/remove", async (req, res) => {
+  const id = idParam(req);
+  const admin = await requireAdminWrite(req, res, id === null ? "/admin/registered-clients" : `/admin/registered-clients/${id}/remove`);
+  if (!admin) return;
+  if (id === null) return notFound(res);
+  try {
+    await removeStaticClient(id, admin.actor);
+    res.redirect("/admin/registered-clients?notice=client-removed");
+  } catch (err) {
+    if (!(err instanceof StaticClientError)) throw err;
+    // The only refusal is "not found" (e.g. removed by a concurrent request).
+    notFound(res);
+  }
 });
 
 // ---------------------------------------------------------------------------

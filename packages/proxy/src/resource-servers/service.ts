@@ -8,6 +8,8 @@ import { config } from "../config.js";
 import { createLogger } from "../logger.js";
 import { Prisma } from "../generated/prisma/client.js";
 import { loadRegistry } from "../resource-registry.js";
+import { writeAudit } from "../admin/audit.js";
+import { revokeGrantsWhere } from "../oauth/revoke-grants.js";
 import { releaseClaimsProblem } from "../reserved-claims.js";
 import { fetchResourceMetadata, type ResourceMetadata } from "./metadata.js";
 import { mergeMetadata, pendingChanges, pendingFingerprint, snapshotChanged, snapshotScopes, snapshotView, widens, type PendingChange } from "./metadata-changes.js";
@@ -165,25 +167,6 @@ async function lockServerRow(tx: Prisma.TransactionClient, identifier: string): 
   await tx.$queryRaw`SELECT id FROM resource_servers WHERE identifier = ${identifier} FOR UPDATE`;
 }
 
-async function audit(
-  tx: Prisma.TransactionClient,
-  actor: string,
-  action: string,
-  target: string,
-  before: Prisma.InputJsonValue | null,
-  after: Prisma.InputJsonValue | null
-): Promise<void> {
-  await tx.adminAuditLog.create({
-    data: {
-      actor,
-      action,
-      target,
-      before: before ?? undefined,
-      after: after ?? undefined,
-    },
-  });
-}
-
 async function requireServer(identifier: string): Promise<ServerRow> {
   const row = await prisma.resourceServer.findUnique({ where: { identifier }, include: { scopePolicies: true } });
   if (!row) throw new ResourceServerError(`No resource server ${JSON.stringify(identifier)}`);
@@ -274,7 +257,7 @@ export async function approveResourceServer(params: ApproveParams, actor: string
         },
         include: { scopePolicies: true },
       });
-      await audit(tx, actor, "resource-server.approve", identifier, null, { ...policyOf(created), ...snapshotView(created.metadata) });
+      await writeAudit(tx, { actor, action: "resource-server.approve", target: identifier, after: { ...policyOf(created), ...snapshotView(created.metadata) } });
       await notifyRegistryChanged(tx);
       return created;
     });
@@ -314,7 +297,7 @@ export async function updateResourceServer(identifier: string, params: UpdatePar
   const before = await requireServer(identifier);
   const row = await prisma.$transaction(async (tx) => {
     const updated = await tx.resourceServer.update({ where: { identifier }, data, include: { scopePolicies: true } });
-    await audit(tx, actor, "resource-server.update", identifier, policyOf(before), policyOf(updated));
+    await writeAudit(tx, { actor, action: "resource-server.update", target: identifier, before: policyOf(before), after: policyOf(updated) });
     await notifyRegistryChanged(tx);
     return updated;
   });
@@ -368,7 +351,7 @@ export async function setScopePolicy(identifier: string, scopeName: string, para
     const afterPolicy = reloaded.scopePolicies.find((p) => p.scopeName === scopeName)!;
     const view = (p: typeof afterPolicy | null) =>
       p === null ? null : { shortLived: p.shortLived, freshSignIn: p.freshSignIn, requireGroups: p.requireGroups, descriptionOverride: p.descriptionOverride };
-    await audit(tx, actor, "resource-server.scope-policy", `${identifier}#${scopeName}`, view(beforePolicy), view(afterPolicy));
+    await writeAudit(tx, { actor, action: "resource-server.scope-policy", target: `${identifier}#${scopeName}`, before: view(beforePolicy), after: view(afterPolicy) });
     await notifyRegistryChanged(tx);
     return reloaded;
   });
@@ -446,7 +429,7 @@ export async function refreshMetadata(identifier: string, actor?: string): Promi
     const before = { ...snapshotView(current.metadata), pendingWidening: current.pendingMetadata !== null };
     const after = { ...snapshotView(stored), pendingWidening: widening };
     if (actor !== undefined || snapshotChanged(before, after) || newPending || before.pendingWidening !== after.pendingWidening) {
-      await audit(tx, actor ?? "system:refresh", "resource-server.refresh", identifier, before, after);
+      await writeAudit(tx, { actor: actor ?? "system:refresh", action: "resource-server.refresh", target: identifier, before, after });
     }
     await notifyRegistryChanged(tx);
   });
@@ -474,7 +457,7 @@ export async function acceptPendingMetadata(identifier: string, fingerprint: str
       data: { metadata: current.pendingMetadata, pendingMetadata: Prisma.DbNull, pendingSince: null },
       include: { scopePolicies: true },
     });
-    await audit(tx, actor, "resource-server.accept-metadata", identifier, snapshotView(current.metadata), snapshotView(updated.metadata));
+    await writeAudit(tx, { actor, action: "resource-server.accept-metadata", target: identifier, before: snapshotView(current.metadata), after: snapshotView(updated.metadata) });
     await notifyRegistryChanged(tx);
     return updated;
   });
@@ -498,10 +481,13 @@ export async function removeResourceServer(identifier: string, actor: string): P
   const now = new Date();
   const counts = await prisma.$transaction(async (tx) => {
     await tx.resourceServer.delete({ where: { identifier } });
-    const g = await tx.grant.updateMany({ where: { resource: identifier, revokedAt: null }, data: { revokedAt: now } });
-    const t = await tx.refreshToken.updateMany({ where: { resource: identifier, revokedAt: null }, data: { revokedAt: now } });
-    const result = { grantsRevoked: g.count, tokensRevoked: t.count };
-    await audit(tx, actor, "resource-server.remove", identifier, policyOf(before), result);
+    const g = await revokeGrantsWhere(tx, { resource: identifier }, now);
+    // Live tokens whose grant was already revoked (or that match no grant) are
+    // not reached by the grant-based revoke; the old code revoked every live
+    // token for the resource, so keep doing that.
+    const strays = await tx.refreshToken.updateMany({ where: { resource: identifier, revokedAt: null }, data: { revokedAt: now } });
+    const result = { grantsRevoked: g.grants, tokensRevoked: g.tokens + strays.count };
+    await writeAudit(tx, { actor, action: "resource-server.remove", target: identifier, before: policyOf(before), after: result });
     await notifyRegistryChanged(tx);
     return result;
   });
