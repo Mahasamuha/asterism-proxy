@@ -109,6 +109,13 @@ describe("createBearerAuthMiddleware", () => {
     }
   });
 
+  it("P0 a delegated token from an actor not allowed is a plain invalid_token 401", async () => {
+    const res = await get({ authorization: `Bearer ${await token({ act: { sub: "actor-client" } })}` });
+    expect(res.status).toBe(401);
+    expect(res.headers.get("www-authenticate")).toBe(`${CHALLENGE}, error="invalid_token"`);
+    expect(await res.json()).toEqual({ error: "invalid_token", error_description: "Bearer token is invalid or expired" });
+  });
+
   it("P0 an array-audience token is rejected at the middleware", async () => {
     const res = await get({ authorization: `Bearer ${await token({ aud: [AUD] })}` });
     expect(res.status).toBe(401);

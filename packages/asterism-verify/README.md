@@ -74,11 +74,15 @@ It is a fresh plain object per call. Keys named `__proto__`, `constructor` and `
 
 ## Delegated tokens
 
-A token issued by RFC 8693 token exchange carries an `act` claim, which the verifier surfaces as `principal.actor`: `{ sub }`, the client acting on the user's behalf. `principal.subject` is still the user, and `principal.clientId` is the user's original client, not the actor. `actor` is undefined for ordinary tokens. Only `actor.sub` is read; nested `act` chains are ignored, and a malformed `act` yields no `actor` (it never appears in `claims` either way).
+A token issued by RFC 8693 token exchange carries an `act` claim naming the client acting on the user's behalf. Its `client_id` is still the user's original client, so a server that ignores `act` could not tell a call made through an actor from the client's own. Delegated tokens are therefore **rejected unless you opt in** with `allowedActors`, the actor client ids you accept:
 
 ```ts
-if (principal.actor) throw new Error(`delegated call via ${principal.actor.sub} refused`); // or just log it
+const config = { issuer, audience, allowedActors: ["https://module.example.test/client.json"] };
 ```
+
+- A token with `act` is rejected with `TokenValidationError` reason `actor_not_allowed` when `allowedActors` is absent or empty, when `act.sub` is not listed, or when `act` is malformed (no non-empty string `sub`). The Express middleware answers it like any invalid token (401, `error="invalid_token"`).
+- An accepted token yields `principal.actor = { sub }`; `principal.subject` is still the user and `principal.clientId` the user's original client. `actor` is undefined for ordinary tokens. Only `act.sub` is read (nested `act` chains are ignored), and `act` never appears in `claims`.
+- `allowedActors` entries must be non-empty strings; `createVerifier` throws otherwise.
 
 ## Advertising scopes
 
