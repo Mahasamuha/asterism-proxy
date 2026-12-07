@@ -97,6 +97,7 @@ grantsRouter.get("/grants", async (req: Request, res: Response) => {
   const grants = await prisma.grant.findMany({
     where: { userId, revokedAt: null },
     orderBy: { grantedAt: "desc" },
+    include: { delegations: { orderBy: { targetResource: "asc" } } },
   });
 
   const rows = await Promise.all(
@@ -119,6 +120,13 @@ grantsRouter.get("/grants", async (req: Request, res: Response) => {
         resourceServerName: resourceServer?.name ?? grant.resource,
         scopes: grant.scopes,
         grantedAt: grant.grantedAt,
+        delegations: grant.delegations.map((d) => ({
+          id: d.id,
+          // A target that is no longer registered still shows (by identifier) so it can be revoked.
+          targetName: lookupResourceServer(d.targetResource)?.name ?? d.targetResource,
+          scopes: d.scopes,
+          releasedClaims: d.releasedClaims,
+        })),
       };
     })
   );
@@ -172,6 +180,43 @@ grantsRouter.post("/grants/:id/revoke", async (req: Request, res: Response) => {
   await prisma.$transaction((tx) => revokeGrantsWhere(tx, { id: grant.id }, new Date()));
 
   log.info({ userId, grantId: grant.id, clientId: grant.clientId, resource: grant.resource }, "Grant revoked");
+  res.redirect("/grants");
+});
+
+// ---------------------------------------------------------------------------
+// POST /grants/:id/delegations/:delegationId/revoke — withdraw one delegation
+// (what the actor may reach on the user's behalf) and keep the grant itself.
+// ---------------------------------------------------------------------------
+
+// Same token as the grant revoke: the button sits in the same /grants page, so it
+// shares that page's cookie, and the token is already bound to the user.
+grantsRouter.post("/grants/:id/delegations/:delegationId/revoke", async (req: Request, res: Response) => {
+  const userId = await getSessionUserId(req);
+  if (!userId) {
+    renderErrorPage(res, 401, "Not signed in.");
+    return;
+  }
+
+  if (!verifyBoundCsrfToken(req, "csrf_grants", GRANTS_CSRF_PURPOSE, userId)) {
+    renderErrorPage(res, 403, "Invalid or missing CSRF token. Please reload and try again.");
+    return;
+  }
+
+  const { id: grantId, delegationId } = req.params;
+  if (typeof grantId !== "string" || typeof delegationId !== "string") {
+    renderErrorPage(res, 404, "Delegation not found.");
+    return;
+  }
+  // The delegation must sit on the grant named in the URL, and that grant must be the user's.
+  const delegation = await prisma.grantDelegation.findUnique({ where: { id: delegationId }, include: { grant: true } });
+  if (!delegation || delegation.grantId !== grantId || delegation.grant.userId !== userId) {
+    renderErrorPage(res, 404, "Delegation not found.");
+    return;
+  }
+
+  await prisma.grantDelegation.delete({ where: { id: delegation.id } });
+
+  log.info({ userId, grantId, delegationId: delegation.id, targetResource: delegation.targetResource }, "Delegation revoked");
   res.redirect("/grants");
 });
 

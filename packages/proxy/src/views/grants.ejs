@@ -18,6 +18,17 @@
               </form>
             </td>
           </tr>
+          <% r.delegations.forEach(function (d) { %>
+          <tr>
+            <td colspan="4" class="muted">On your behalf, <%= r.resourceServerName %> can reach <strong><%= d.targetName %></strong>: <% d.scopes.forEach(function (s, i) { %><% if (i) { %>, <% } %><code><%= s %></code><% }); %><% if (d.releasedClaims.length) { %>, sharing <%= d.releasedClaims.join(", ") %><% } %></td>
+            <td>
+              <form method="POST" action="/grants/<%= r.id %>/delegations/<%= d.id %>/revoke">
+                <input type="hidden" name="csrf_token" value="<%= csrfToken %>">
+                <button type="submit" class="ghost">revoke</button>
+              </form>
+            </td>
+          </tr>
+          <% }); %>
           <% }); %>
         </tbody>
       </table>

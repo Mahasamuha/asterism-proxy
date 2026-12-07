@@ -37,6 +37,17 @@
           <% }) %>
         </ul>
       </section>
+      <% if (delegations && delegations.length) { %>
+      <section class="grant-box" aria-labelledby="delegation-title">
+        <p class="eyebrow" id="delegation-title">on your behalf</p>
+        <p class="grant-lead">On your behalf, <strong><%= resourceServerName %></strong> can also reach:</p>
+        <ul class="scope-list">
+          <% delegations.forEach(function(d) { %>
+            <li><%= d.name %> — <%= d.scopeDescriptions.map(function(s) { return s.description; }).join(", ") %><% if (d.releasedClaims.length) { %>, and share <%= d.releasedClaims.join(", ") %><% } %></li>
+          <% }) %>
+        </ul>
+      </section>
+      <% } %>
       <% if (releasedClaims && releasedClaims.length) { %>
         <p><%= clientName %> and <%= resourceServerName %> will receive these details from your account: <%= releasedClaims.join(", ") %></p>
       <% } %>
