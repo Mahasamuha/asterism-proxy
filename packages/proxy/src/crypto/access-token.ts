@@ -26,6 +26,11 @@ export interface MintAccessTokenParams {
   /** Claim names the user consented to for this grant (already intersected with
    * the registry's current releaseClaims by the caller). Empty releases none. */
   releaseClaims: string[];
+  /** RFC 8693 §4.1 actor: emitted as `act: { sub }`. Only the exchange sets this. */
+  actor?: { sub: string };
+  /** Upper bound on the lifetime in seconds (e.g. the subject token's remaining
+   * life); the token lives min(normal TTL, maxTtlSeconds). */
+  maxTtlSeconds?: number;
 }
 
 export interface MintedAccessToken {
@@ -62,11 +67,17 @@ export async function mintAccessToken(params: MintAccessTokenParams): Promise<Mi
   const isShortLived = scopes.some(
     (scope) => resourceServer.scopes.find((s) => s.name === scope)?.shortLived === true
   );
-  const expiresIn = isShortLived ? SHORT_LIVED_TTL_SECONDS : DEFAULT_TTL_SECONDS;
+  const normalTtl = isShortLived ? SHORT_LIVED_TTL_SECONDS : DEFAULT_TTL_SECONDS;
+  const { maxTtlSeconds } = params;
+  if (maxTtlSeconds !== undefined && !(Number.isFinite(maxTtlSeconds) && maxTtlSeconds > 0)) {
+    throw new Error("mintAccessToken: maxTtlSeconds must be a positive finite number");
+  }
+  const expiresIn = maxTtlSeconds === undefined ? normalTtl : Math.min(normalTtl, maxTtlSeconds);
 
   // Upstream identity claims the user consented to for this grant. Spread first, so
   // the protocol claims below always win (reserved names are also rejected at
-  // registry load and in selectReleasedClaims).
+  // registry load and in selectReleasedClaims; `act` is on that list, so released
+  // claims can never carry one).
   const released = await loadReleasedClaims(params.userId, params.releaseClaims);
 
   const accessToken = await signJwt(
@@ -78,6 +89,8 @@ export async function mintAccessToken(params: MintAccessTokenParams): Promise<Mi
       client_id: params.clientId,
       scope: scopes.join(" "),
       jti: randomUUID(),
+      // After the spread, so nothing released can forge or override the actor.
+      ...(params.actor && { act: { sub: params.actor.sub } }),
     },
     expiresIn
   );

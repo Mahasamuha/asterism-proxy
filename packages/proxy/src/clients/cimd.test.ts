@@ -26,6 +26,7 @@ import {
   clientNameProblem,
   DEFAULT_GRANT_TYPES,
   DEVICE_GRANT_TYPE,
+  TOKEN_EXCHANGE_GRANT_TYPE,
   isHttpsOrLoopbackRedirectUri,
   computeExpiresAt,
   CimdValidationError,
@@ -198,6 +199,66 @@ describe("validateDocument", () => {
     expect(bad({ token_endpoint_auth_method: "client_secret_basic" })).toThrow(/token_endpoint_auth_method/);
     // jwks_uri is ignored (not kept) for public clients
     expect(doc({ jwks_uri: "https://a.com/jwks" }).jwks_uri).toBeUndefined();
+  });
+});
+
+describe("validateDocument: token-exchange-only clients", () => {
+  const exchange = (over: Record<string, unknown> = {}) =>
+    validateDocument(ID, {
+      client_id: ID,
+      client_name: "Module",
+      grant_types: [TOKEN_EXCHANGE_GRANT_TYPE],
+      token_endpoint_auth_method: "private_key_jwt",
+      jwks_uri: "https://app.example.com/jwks.json",
+      ...over,
+    });
+
+  it("accepts a document without redirect_uris or response_types and normalises both to []", () => {
+    expect(exchange()).toMatchObject({
+      redirect_uris: [],
+      response_types: [],
+      grant_types: [TOKEN_EXCHANGE_GRANT_TYPE],
+      token_endpoint_auth_method: "private_key_jwt",
+      jwks_uri: "https://app.example.com/jwks.json",
+    });
+  });
+
+  it("accepts empty redirect_uris and response_types arrays", () => {
+    expect(exchange({ redirect_uris: [], response_types: [] })).toMatchObject({ redirect_uris: [], response_types: [] });
+  });
+
+  it("still treats it as exchange-only when unsupported grant types are listed alongside", () => {
+    expect(exchange({ grant_types: [TOKEN_EXCHANGE_GRANT_TYPE, "implicit"] }).grant_types).toEqual([TOKEN_EXCHANGE_GRANT_TYPE]);
+  });
+
+  it("rejects listed redirect_uris", () => {
+    expect(() => exchange({ redirect_uris: ["https://app.example.com/cb"] })).toThrow(/redirect_uris must be omitted/);
+  });
+
+  it("rejects non-empty response_types", () => {
+    expect(() => exchange({ response_types: ["code"] })).toThrow(/response_types must be omitted or empty/);
+  });
+
+  it("rejects a public client", () => {
+    expect(() => exchange({ token_endpoint_auth_method: "none" })).toThrow(/private_key_jwt/);
+    expect(() => exchange({ token_endpoint_auth_method: undefined })).toThrow(/private_key_jwt/);
+  });
+
+  it("still requires jwks_uri", () => {
+    expect(() => exchange({ jwks_uri: undefined })).toThrow(/jwks_uri is required/);
+  });
+
+  it("a mixed document still needs redirect URIs and authorization_code", () => {
+    const mixed = { grant_types: ["authorization_code", TOKEN_EXCHANGE_GRANT_TYPE] };
+    expect(() => exchange(mixed)).toThrow(/redirect_uris must be a non-empty array/);
+    expect(exchange({ ...mixed, redirect_uris: ["https://app.example.com/cb"] })).toMatchObject({
+      redirect_uris: ["https://app.example.com/cb"],
+      response_types: ["code"],
+    });
+  });
+
+  it("a document listing only unsupported grant types is not exchange-only", () => {
+    expect(() => exchange({ grant_types: ["implicit"] })).toThrow(/redirect_uris must be a non-empty array/);
   });
 });
 
