@@ -10,6 +10,7 @@ vi.mock("../clients/cimd.js", async (importOriginal) => ({ ...(await importOrigi
 vi.mock("./client-assertion.js", () => ({ authenticateClient: vi.fn() }));
 vi.mock("../crypto/access-token.js", () => ({ mintAccessToken: vi.fn(), UnregisteredResourceError: class UnregisteredResourceError extends Error {} }));
 vi.mock("../identity/upstream-refresh.js", () => ({ recheckUpstream: vi.fn() }));
+vi.mock("./token-exchange.js", () => ({ handleTokenExchangeGrant: vi.fn(async (_body: unknown, res: { json: (b: unknown) => void }) => res.json({ dispatched: "token-exchange" })) }));
 
 import { prisma } from "../db.js";
 import { resolveClient } from "../clients/cimd.js";
@@ -44,7 +45,7 @@ beforeEach(() => {
     return client;
   });
   m("user", "findFirst").mockResolvedValue({ id: "u1" });
-  mint.mockReset().mockResolvedValue({ accessToken: "access.jwt", expiresIn: 900 });
+  mint.mockReset().mockImplementation(async (p) => ({ accessToken: "access.jwt", expiresIn: 900, scopes: p.scopes }));
   recheck.mockReset().mockResolvedValue({ ok: true });
 });
 
@@ -94,6 +95,12 @@ describe("POST /oauth/token routing (P1)", () => {
     const r = await token(fields);
     expect(r.status).toBe(400);
     expect(r.json["error"]).toBe("unsupported_grant_type");
+  });
+
+  it("routes the token-exchange grant type to its handler", async () => {
+    const r = await token({ grant_type: "urn:ietf:params:oauth:grant-type:token-exchange" });
+    expect(r.status).toBe(200);
+    expect(r.json).toEqual({ dispatched: "token-exchange" });
   });
 
   it("a request with no body at all -> unsupported_grant_type, not a crash", async () => {

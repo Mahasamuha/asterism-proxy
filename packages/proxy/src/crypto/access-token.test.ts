@@ -67,8 +67,9 @@ describe("mintAccessToken", () => {
   });
 
   it("mints only scopes the server still declares", async () => {
-    await mintAccessToken(params({ scopes: ["read", "dropped", "write"] }));
+    const out = await mintAccessToken(params({ scopes: ["read", "dropped", "write"] }));
     expect(h.signJwt.mock.calls[0]![0]["scope"]).toBe("read write");
+    expect(out.scopes).toEqual(["read", "write"]);
   });
 
   it("drops offline_access and undeclared scopes, and bases the lifetime on what is left", async () => {

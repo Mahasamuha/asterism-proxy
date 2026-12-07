@@ -2,6 +2,7 @@ import { prisma } from "../db.js";
 import { config } from "../config.js";
 import { RESERVED_CLAIMS } from "../reserved-claims.js";
 import { createLogger } from "../logger.js";
+import { lookupResourceServer } from "../resource-registry.js";
 
 const log = createLogger("released-claims");
 
@@ -26,6 +27,12 @@ const MAX_CLAIM_JSON_LENGTH = 4096;
  * needs a fresh consent. */
 export function consentedClaimNames(grantReleased: readonly string[], registryReleased: readonly string[]): string[] {
   return registryReleased.filter((name) => grantReleased.includes(name));
+}
+
+/** Identity claims a grant may put in an access token for `resource`: those the
+ * user consented to that the registry still releases for it. */
+export function grantClaimNames(resource: string, grantReleased: readonly string[]): string[] {
+  return consentedClaimNames(grantReleased, lookupResourceServer(resource)?.releaseClaims ?? []);
 }
 
 /** The subset of `names` present (not undefined/null) in the user's upstream

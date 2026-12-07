@@ -4,14 +4,16 @@ import { prisma } from "../db.js";
 import { createLogger } from "../logger.js";
 import { mintAccessToken, UnregisteredResourceError, type MintAccessTokenParams, type MintedAccessToken } from "../crypto/access-token.js";
 import { issueRefreshToken, accessTokenScopes, refreshableScopes, permittedScopes } from "../crypto/refresh-token.js";
-import { clientDeclaresGrantType, DEVICE_GRANT_TYPE } from "../clients/cimd.js";
+import { clientDeclaresGrantType, DEVICE_GRANT_TYPE, TOKEN_EXCHANGE_GRANT_TYPE } from "../clients/cimd.js";
+import { handleTokenExchangeGrant } from "./token-exchange.js";
 import { authenticateClient } from "./client-assertion.js";
 import { incrementCounter } from "../metrics.js";
 import { bodyOf, stringField } from "../http-params.js";
 import { limitOauthEndpoint } from "../rate-limit.js";
 import { recheckUpstream } from "../identity/upstream-refresh.js";
-import { consentedClaimNames } from "../identity/released-claims.js";
-import { isRegisteredResource, lookupResourceServer } from "../resource-registry.js";
+import { grantClaimNames } from "../identity/released-claims.js";
+import { isUserActive } from "../identity/user-status.js";
+import { isRegisteredResource } from "../resource-registry.js";
 
 const log = createLogger("token");
 
@@ -25,22 +27,6 @@ tokenRouter.use("/oauth/token", (_req: Request, res: Response, next: NextFunctio
   res.set({ "Cache-Control": "no-store", Pragma: "no-cache" });
   next();
 });
-
-/** Identity claims a grant may put in an access token: those the user
- * consented to that the registry still releases for the resource. */
-function grantClaims(resource: string, grantReleased: readonly string[]): string[] {
-  return consentedClaimNames(grantReleased, lookupResourceServer(resource)?.releaseClaims ?? []);
-}
-
-/** A deactivated user (User.deactivatedAt, or a LocalUser with isActive=false)
- * must not receive tokens from any grant. Same predicate as session validation. */
-async function isUserActive(userId: string): Promise<boolean> {
-  const user = await prisma.user.findFirst({
-    where: { id: userId, deactivatedAt: null, OR: [{ localUser: null }, { localUser: { isActive: true } }] },
-    select: { id: true },
-  });
-  return user !== null;
-}
 
 function rejectInactiveUser(res: Response): void {
   res.status(400).json({ error: "invalid_grant", error_description: "User account is deactivated" });
@@ -74,6 +60,11 @@ tokenRouter.post("/oauth/token", limitOauthEndpoint, async (req: Request, res: R
   }
   if (grantType === "urn:ietf:params:oauth:grant-type:device_code") {
     await handleDeviceCodeGrant(body, res);
+    return;
+  }
+
+  if (grantType === TOKEN_EXCHANGE_GRANT_TYPE) {
+    await handleTokenExchangeGrant(body, res);
     return;
   }
 
@@ -201,7 +192,7 @@ async function handleAuthorizationCodeGrant(body: Record<string, unknown>, res: 
     clientId: entry.clientId,
     resource: entry.resource,
     scopes: accessTokenScopes(entry.scopes),
-    releaseClaims: grantClaims(entry.resource, codeGrant.releasedClaims),
+    releaseClaims: grantClaimNames(entry.resource, codeGrant.releasedClaims),
   }, res);
   if (!minted) return;
   const { accessToken, expiresIn } = minted;
@@ -357,7 +348,7 @@ async function handleRefreshTokenGrant(body: Record<string, unknown>, res: Respo
     clientId: entry.clientId,
     resource: entry.resource,
     scopes: accessTokenScopes(scopes),
-    releaseClaims: grantClaims(entry.resource, grant.releasedClaims),
+    releaseClaims: grantClaimNames(entry.resource, grant.releasedClaims),
   }, res);
   if (!minted) return;
   const { accessToken, expiresIn } = minted;
@@ -517,7 +508,7 @@ async function handleDeviceCodeGrant(body: Record<string, unknown>, res: Respons
     clientId: entry.clientId,
     resource: entry.resource,
     scopes: accessTokenScopes(entry.scopes),
-    releaseClaims: grantClaims(entry.resource, deviceGrant?.releasedClaims ?? []),
+    releaseClaims: grantClaimNames(entry.resource, deviceGrant?.releasedClaims ?? []),
   }, res);
   if (!minted) return;
   const { accessToken, expiresIn } = minted;

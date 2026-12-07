@@ -36,6 +36,8 @@ export interface MintAccessTokenParams {
 export interface MintedAccessToken {
   accessToken: string;
   expiresIn: number;
+  /** The scopes actually in the token: those requested that the resource still declares. */
+  scopes: string[];
 }
 
 /** Mints an MCP access token per §5. Shared by T14 (authorization_code) and
@@ -95,5 +97,5 @@ export async function mintAccessToken(params: MintAccessTokenParams): Promise<Mi
     expiresIn
   );
 
-  return { accessToken, expiresIn };
+  return { accessToken, expiresIn, scopes };
 }
