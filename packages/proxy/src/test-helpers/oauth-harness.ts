@@ -1,9 +1,10 @@
-import express, { type Express, type NextFunction, type Request, type Response, type Router } from "express";
+import express, { type Express, type Response, type Router } from "express";
 import cookieParser from "cookie-parser";
 import path from "node:path";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { vi, type Mock } from "vitest";
+import { errorBoundary } from "../error-boundary.js";
 import { PROXY_DIR, TEST_COOKIE_SECRET } from "./env.js";
 
 /** Fixtures shared by the oauth/* route tests. */
@@ -105,9 +106,7 @@ export async function startRouterAppWith(opts: { trustProxy?: boolean }, ...rout
   app.use(express.urlencoded({ extended: true }));
   app.use(cookieParser(TEST_COOKIE_SECRET));
   for (const r of routers) app.use(r);
-  app.use((_err: unknown, _req: Request, res: Response, _next: NextFunction) => {
-    res.status(500).json({ error: "server_error" });
-  });
+  app.use(errorBoundary);
   const server: Server = app.listen(0, "127.0.0.1");
   await new Promise<void>((resolve, reject) => {
     server.once("listening", resolve);

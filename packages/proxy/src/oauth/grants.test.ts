@@ -8,21 +8,22 @@ import { config } from "../config.js";
 vi.mock("../db.js", async () => ({ prisma: (await import("../test-helpers/oauth-harness.js")).createPrismaMock() }));
 vi.mock("../resource-registry.js", async () => (await import("../test-helpers/oauth-harness.js")).fakeResourceRegistry());
 vi.mock("../clients/cimd.js", () => ({ resolveClient: vi.fn() }));
-vi.mock("./client-assertion.js", () => ({ authenticateConfidentialClient: vi.fn() }));
+vi.mock("./client-assertion.js", () => ({ authenticateClient: vi.fn() }));
 vi.mock("../identity/oidc.js", () => ({ startUpstreamAuth: vi.fn() }));
 vi.mock("../identity/session.js", async (importOriginal) => ({ ...(await importOriginal<typeof import("../identity/session.js")>()), getSessionUserId: vi.fn() }));
 
 import { prisma } from "../db.js";
 import { resolveClient } from "../clients/cimd.js";
 import { getSessionUserId } from "../identity/session.js";
-import { authenticateConfidentialClient } from "./client-assertion.js";
+import { authenticateClient } from "./client-assertion.js";
+import { OAuthError } from "./oauth-error.js";
 import { grantsRouter } from "./grants.js";
 import { resetRateLimiters } from "../rate-limit.js";
 
 const db = prisma as unknown as ReturnType<typeof createPrismaMock>;
 const resolve = vi.mocked(resolveClient);
 const session = vi.mocked(getSessionUserId);
-const authenticate = vi.mocked(authenticateConfidentialClient);
+const authenticate = vi.mocked(authenticateClient);
 const m = (model: string, method: string) => db[model]![method]!;
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 
@@ -57,7 +58,13 @@ beforeEach(() => {
   resetRateLimiters();
   db.reset();
   resolve.mockReset().mockResolvedValue(clientRow() as never);
-  authenticate.mockReset().mockResolvedValue({ ok: true });
+  // Stands in for the real authenticateClient: resolve through the mocked
+  // resolveClient, and refuse an unresolvable client the way the real one does.
+  authenticate.mockReset().mockImplementation(async (clientId) => {
+    const client = await resolve(clientId);
+    if (!client) throw new OAuthError("invalid_client", "Client could not be resolved");
+    return client;
+  });
   session.mockReset().mockResolvedValue("u1");
   m("refreshToken", "updateMany").mockResolvedValue({ count: 2 });
   m("authorizationRequest", "create").mockResolvedValue({});
@@ -109,13 +116,12 @@ describe("POST /oauth/revoke (RFC 7009)", () => {
     expect(r.status).toBe(400);
     expect(r.json["error"]).toBe("invalid_client");
     expect(r.json["error_description"]).toBe("Client could not be resolved");
-    expect(authenticate).not.toHaveBeenCalled();
     expect(m("refreshToken", "updateMany")).not.toHaveBeenCalled();
   });
 
   it("a failing client assertion is rejected and revokes nothing (P0)", async () => {
     m("refreshToken", "findUnique").mockResolvedValue(rtEntry());
-    authenticate.mockResolvedValue({ ok: false, error: "invalid_client", errorDescription: "bad" });
+    authenticate.mockRejectedValue(new OAuthError("invalid_client", "bad"));
     const r = await revoke({ token: "rt", client_id: CLIENT_ID });
     expect(r.status).toBe(400);
     expect(r.json["error"]).toBe("invalid_client");

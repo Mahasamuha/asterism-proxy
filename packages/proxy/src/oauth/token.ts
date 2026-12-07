@@ -4,8 +4,8 @@ import { prisma } from "../db.js";
 import { createLogger } from "../logger.js";
 import { mintAccessToken, UnregisteredResourceError, type MintAccessTokenParams, type MintedAccessToken } from "../crypto/access-token.js";
 import { issueRefreshToken, accessTokenScopes, refreshableScopes, permittedScopes } from "../crypto/refresh-token.js";
-import { clientDeclaresGrantType, DEVICE_GRANT_TYPE, resolveClient } from "../clients/cimd.js";
-import { authenticateConfidentialClient } from "./client-assertion.js";
+import { clientDeclaresGrantType, DEVICE_GRANT_TYPE } from "../clients/cimd.js";
+import { authenticateClient } from "./client-assertion.js";
 import { incrementCounter } from "../metrics.js";
 import { bodyOf, stringField } from "../http-params.js";
 import { limitOauthEndpoint } from "../rate-limit.js";
@@ -170,16 +170,7 @@ async function handleAuthorizationCodeGrant(body: Record<string, unknown>, res: 
   // Confidential clients (T16) must authenticate before the code is
   // consumed — checked here, not after, so a bad assertion doesn't burn a
   // code a legitimate retry could still use.
-  const client = await resolveClient(client_id);
-  if (!client) {
-    res.status(400).json({ error: "invalid_client", error_description: "Client could not be resolved" });
-    return;
-  }
-  const auth = await authenticateConfidentialClient(client, body);
-  if (!auth.ok) {
-    res.status(400).json({ error: auth.error, error_description: auth.errorDescription });
-    return;
-  }
+  await authenticateClient(client_id, body);
 
   if (consumed) {
     // Client, redirect_uri, verifier and client authentication all check out:
@@ -299,16 +290,7 @@ async function handleRefreshTokenGrant(body: Record<string, unknown>, res: Respo
 
   // Confidential clients (T16) must authenticate before anything is claimed
   // or revoked, for the same reason as the authorization_code grant above.
-  const client = await resolveClient(client_id);
-  if (!client) {
-    res.status(400).json({ error: "invalid_client", error_description: "Client could not be resolved" });
-    return;
-  }
-  const auth = await authenticateConfidentialClient(client, body);
-  if (!auth.ok) {
-    res.status(400).json({ error: auth.error, error_description: auth.errorDescription });
-    return;
-  }
+  await authenticateClient(client_id, body);
 
   if (entry.rotatedTo !== null) {
     // Reuse of an already-rotated token is a strong signal of theft — revoke
@@ -509,16 +491,7 @@ async function handleDeviceCodeGrant(body: Record<string, unknown>, res: Respons
   }
 
   // Confidential clients (T16) must authenticate before the code is consumed.
-  const client = await resolveClient(client_id);
-  if (!client) {
-    res.status(400).json({ error: "invalid_client", error_description: "Client could not be resolved" });
-    return;
-  }
-  const auth = await authenticateConfidentialClient(client, body);
-  if (!auth.ok) {
-    res.status(400).json({ error: auth.error, error_description: auth.errorDescription });
-    return;
-  }
+  const client = await authenticateClient(client_id, body);
   // Re-checked here as well: the client's document can change between the
   // device authorization request and redemption.
   if (!clientDeclaresGrantType(client, DEVICE_GRANT_TYPE)) {

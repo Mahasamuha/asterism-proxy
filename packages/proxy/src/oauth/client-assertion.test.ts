@@ -5,10 +5,13 @@ import { makeEs256Key, makeRs256Key, type TestKey } from "../test-helpers/keys.j
 
 vi.mock("../db.js", async () => ({ prisma: (await import("../test-helpers/oauth-harness.js")).createPrismaMock() }));
 vi.mock("../clients/safe-fetch.js", () => ({ safeFetchJson: vi.fn() }));
+vi.mock("../clients/cimd.js", async (importOriginal) => ({ ...(await importOriginal<typeof import("../clients/cimd.js")>()), resolveClient: vi.fn() }));
 
 import { config } from "../config.js";
 import { safeFetchJson } from "../clients/safe-fetch.js";
-import { authenticateConfidentialClient, verifyClientAssertion } from "./client-assertion.js";
+import { resolveClient } from "../clients/cimd.js";
+import { authenticateClient, authenticateConfidentialClient, verifyClientAssertion } from "./client-assertion.js";
+import { OAuthError } from "./oauth-error.js";
 
 const fetchJson = vi.mocked(safeFetchJson);
 const AUD = `${config.issuerUrl}/oauth/token`;
@@ -279,3 +282,37 @@ describe("client JWKS cache lifetime (P1)", () => {
   });
 });
 
+describe("authenticateClient", () => {
+  const resolve = vi.mocked(resolveClient);
+  const confidential = () =>
+    clientRow({ clientId, metadata: { token_endpoint_auth_method: "private_key_jwt", jwks_uri: jwksUri } }) as never;
+
+  beforeEach(() => resolve.mockReset());
+
+  it("throws invalid_client when the client cannot be resolved", async () => {
+    resolve.mockResolvedValue(null);
+    await expect(authenticateClient(clientId, {})).rejects.toMatchObject({
+      name: "OAuthError", error: "invalid_client", description: "Client could not be resolved", status: 400,
+    });
+  });
+
+  it("returns a public client without an assertion", async () => {
+    const client = clientRow({ clientId }) as never;
+    resolve.mockResolvedValue(client);
+    expect(await authenticateClient(clientId, {})).toBe(client);
+    expect(resolve).toHaveBeenCalledWith(clientId);
+  });
+
+  it("returns a confidential client that presents a valid assertion", async () => {
+    const client = confidential();
+    resolve.mockResolvedValue(client);
+    expect(await authenticateClient(clientId, { client_assertion_type: GRANT_TYPE_JWT_BEARER, client_assertion: await assertion() })).toBe(client);
+  });
+
+  it("propagates a confidential client's authentication failure as an OAuthError with its code and description", async () => {
+    resolve.mockResolvedValue(confidential());
+    const err = await authenticateClient(clientId, {}).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(OAuthError);
+    expect(err).toMatchObject({ error: "invalid_client", description: "client_assertion is required for this client" });
+  });
+});

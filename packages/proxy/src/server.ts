@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import cookieParser from "cookie-parser";
 import { createLogger } from "./logger.js";
+import { errorBoundary } from "./error-boundary.js";
 import { config } from "./config.js";
 import { loadRegistry } from "./resource-registry.js";
 import { jwksRouter } from "./crypto/jwks-router.js";
@@ -128,23 +129,7 @@ app.use((_req: Request, res: Response) => {
   res.status(404).type("text/plain").send("Not Found");
 });
 
-// Centralized error boundary (§10): route handlers throw, Express 5 forwards
-// rejected async handlers here automatically. Never leak internals.
-app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
-  log.error({ err, path: req.path }, "Unhandled request error");
-  if (res.headersSent) return;
-  // body-parser (malformed JSON, oversized body, bad charset...) and other
-  // http-errors carry a 4xx status: those are the client's fault, and the status
-  // (413 too large, 415 bad charset...) is kept. Anything else
-  // is ours; its details are logged above and never returned.
-  const e = err as { status?: unknown; statusCode?: unknown } | null;
-  const status = typeof e?.status === "number" ? e.status : typeof e?.statusCode === "number" ? e.statusCode : 0;
-  if (status >= 400 && status <= 499) {
-    res.status(status).json({ error: "invalid_request", error_description: "The request could not be processed" });
-    return;
-  }
-  res.status(500).json({ error: "server_error", error_description: "An internal error occurred" });
-});
+app.use(errorBoundary);
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   const server = createServer(app);
