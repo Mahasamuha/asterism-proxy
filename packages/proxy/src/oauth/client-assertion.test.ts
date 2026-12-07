@@ -10,7 +10,7 @@ vi.mock("../clients/cimd.js", async (importOriginal) => ({ ...(await importOrigi
 import { config } from "../config.js";
 import { safeFetchJson } from "../clients/safe-fetch.js";
 import { resolveClient } from "../clients/cimd.js";
-import { authenticateClient, authenticateConfidentialClient, verifyClientAssertion } from "./client-assertion.js";
+import { authenticateClient, authenticateConfidentialClient, authMethodOf, verifyClientAssertion } from "./client-assertion.js";
 import { OAuthError } from "./oauth-error.js";
 
 const fetchJson = vi.mocked(safeFetchJson);
@@ -187,6 +187,16 @@ describe("jti scoping (P0)", () => {
     await expect(verifyClientAssertion(clientId, jwksUri, await assertion({ jti }))).resolves.toBeUndefined();
     await expect(verifyClientAssertion(other, jwksUri, await assertion({ jti, iss: other, sub: other }))).resolves.toBeUndefined();
     await expect(verifyClientAssertion(clientId, jwksUri, await assertion({ jti }))).rejects.toThrow(/already been used/);
+  });
+});
+
+describe("authMethodOf", () => {
+  it.each([
+    ["private_key_jwt", { token_endpoint_auth_method: "private_key_jwt" }],
+    ["none", {}],
+    ["none", { token_endpoint_auth_method: 7 }],
+  ])("is %s for metadata %j", (expected, metadata) => {
+    expect(authMethodOf(clientRow({ clientId, metadata }) as never)).toBe(expected);
   });
 });
 

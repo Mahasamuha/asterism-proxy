@@ -1,3 +1,4 @@
+import { isDelegableScope } from "../delegable-scope.js";
 import { lookupResourceServer } from "../resource-registry.js";
 import { groupsSatisfy, loadUserGroups } from "../identity/released-claims.js";
 import { policiesForActor } from "./exchange-policy.js";
@@ -52,7 +53,7 @@ export async function delegableTargets(actorResource: string, userId: string): P
     const scopeDescriptions: DelegableTarget["scopeDescriptions"] = [];
     for (const name of policy.scopes) {
       const scope = target.scopes.find((s) => s.name === name);
-      if (!scope || scope.shortLived || scope.freshSignIn) continue;
+      if (!scope || !isDelegableScope(scope)) continue;
       // Groups are only loaded when a gated scope is actually in play.
       if (scope.requireGroups) groups ??= await loadUserGroups(userId);
       if (!groupsSatisfy(groups ?? [], scope.requireGroups)) continue;

@@ -8,9 +8,10 @@ import { permittedScopes } from "../crypto/refresh-token.js";
 import { clientDeclaresGrantType, TOKEN_EXCHANGE_GRANT_TYPE } from "../clients/cimd.js";
 import { grantClaimNames } from "../identity/released-claims.js";
 import { isUserActive } from "../identity/user-status.js";
-import { isRegisteredResource } from "../resource-registry.js";
+import { isDelegableScope } from "../delegable-scope.js";
+import { isRegisteredResource, lookupResourceServer } from "../resource-registry.js";
 import { stringField } from "../http-params.js";
-import { authenticateClient } from "./client-assertion.js";
+import { authenticateClient, authMethodOf } from "./client-assertion.js";
 import { findPolicy } from "./exchange-policy.js";
 import { OAuthError } from "./oauth-error.js";
 
@@ -61,7 +62,6 @@ async function exchange(body: Record<string, unknown>, res: Response): Promise<v
     throw new OAuthError("invalid_request", "actor_token is not supported: the authenticated client is the actor");
   }
   const target = targetResource(body);
-  if (!isRegisteredResource(target)) throw new OAuthError("invalid_target", "Unknown resource");
   const requestedScopes = stringField(body, "scope")?.split(" ").filter(Boolean);
   const clientId = stringField(body, "client_id");
   if (!clientId) throw new OAuthError("invalid_request", "client_id is required");
@@ -69,13 +69,16 @@ async function exchange(body: Record<string, unknown>, res: Response): Promise<v
   // 2. Authenticate before any token or database work that reveals state.
   // Public clients can never be actors, whatever their metadata declares.
   const client = await authenticateClient(clientId, body);
-  const authMethod = (client.metadata as { token_endpoint_auth_method?: unknown } | null)?.token_endpoint_auth_method;
-  if (authMethod !== "private_key_jwt") {
+  if (authMethodOf(client) !== "private_key_jwt") {
     throw new OAuthError("unauthorized_client", "Token exchange requires a client that authenticates with private_key_jwt");
   }
   if (!clientDeclaresGrantType(client, TOKEN_EXCHANGE_GRANT_TYPE)) {
     throw new OAuthError("unauthorized_client", "Client is not registered for the token-exchange grant");
   }
+  // Only now: checked before authentication, an unknown target would let an
+  // unauthenticated caller probe which resources are registered. Same
+  // description as the policy refusal, so the two cannot be told apart.
+  if (!isRegisteredResource(target)) throw new OAuthError("invalid_target", NOT_PERMITTED);
 
   // 3. The subject token. Nothing about why it failed goes back to the caller.
   let subject;
@@ -117,9 +120,13 @@ async function exchange(body: Record<string, unknown>, res: Response): Promise<v
 
   // 8. Scopes: what the user consented to AND the operator allows AND the user
   // still qualifies for. The subject token's own scope is not consulted: it
-  // was issued for the module's audience, not for the target.
+  // was issued for the module's audience, not for the target. Delegability is
+  // re-checked against the live registry: a scope marked step-up or fresh
+  // sign-in after the user consented and the policy was written must stop
+  // being exchangeable.
   const policyScopes = new Set(policy.scopes);
-  const allowed = await permittedScopes(target, sub, delegation.scopes.filter((s) => policyScopes.has(s)));
+  const delegableNow = new Set(lookupResourceServer(target)?.scopes.filter(isDelegableScope).map((s) => s.name));
+  const allowed = await permittedScopes(target, sub, delegation.scopes.filter((s) => policyScopes.has(s) && delegableNow.has(s)));
   let issued = allowed;
   if (requestedScopes) {
     if (!requestedScopes.every((s) => allowed.includes(s))) {
@@ -144,9 +151,11 @@ async function exchange(body: Record<string, unknown>, res: Response): Promise<v
     });
   } catch (err) {
     if (!(err instanceof UnregisteredResourceError)) throw err;
-    throw new OAuthError("invalid_target", "Unknown resource");
+    throw new OAuthError("invalid_target", NOT_PERMITTED);
   }
-
+  // mintAccessToken keeps only scopes the target still declares; if none
+  // survive, the token is discarded rather than issued with no scope.
+  if (minted.scopes.length === 0) throw new OAuthError("invalid_scope", "No scope is available for this exchange");
 
   incrementCounter("token_exchange_total", { outcome: "issued" });
   log.info({ userId: sub, actorClientId: client.clientId, clientId: originalClientId, resource: target }, "Issued exchanged access token");

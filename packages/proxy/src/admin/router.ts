@@ -2,6 +2,7 @@ import { Router, type NextFunction, type Request, type Response } from "express"
 import { config } from "../config.js";
 import { prisma } from "../db.js";
 import { createLogger } from "../logger.js";
+import { isDelegableScope } from "../delegable-scope.js";
 import { getSession, reauthenticatedAt } from "../identity/session.js";
 import { issueBoundCsrfToken, verifyBoundCsrfToken } from "../identity/csrf.js";
 import { createSelfLoginRequest } from "../identity/self-login.js";
@@ -63,8 +64,8 @@ const NOTICES: Record<string, string> = {
   removed: "Server removed.",
   created: "Client registered.",
   "policy-created": "Exchange policy added.",
-  "policy-saved": "Exchange policy saved.",
-  "policy-removed": "Exchange policy removed. Users' delegations for it were kept; they apply again if the policy is re-added.",
+  "policy-saved": "Exchange policy saved. Users' delegations for it were deleted; users must consent again.",
+  "policy-removed": "Exchange policy removed. Users' delegations for it were deleted; users must consent again if a policy is added back.",
   "client-saved": "Client saved. Existing grants were not changed.",
   "client-removed":
     "Client removed. Its grants and refresh tokens were revoked; access tokens already issued stay valid until they expire (at most 15 minutes). The counts are in the audit log.",
@@ -331,16 +332,29 @@ function submittedPolicyFormOf(body: Record<string, unknown>): PolicyForm {
   return { targetResource: stringField(body, "target_resource") ?? "", actorClientId: stringField(body, "actor_client_id") ?? "", scopes: stringField(body, "scopes") ?? "" };
 }
 
-/** The server's page. `policyForm` refills the add-policy form after a refusal. */
-async function renderServer(res: Response, status: ResourceServerStatus, extra: { error?: string | null; notice?: string | null; policyForm?: PolicyForm }, code = 200): Promise<void> {
+/** The edit form of one stored policy, refilled with what the admin submitted. */
+interface PolicyEdit {
+  id: string;
+  actorClientId: string;
+  scopes: string;
+}
+
+/** The server's page. `policyForm` refills the add-policy form after a refusal,
+ * `policyEdit` the edit form of one existing policy. */
+async function renderServer(
+  res: Response,
+  status: ResourceServerStatus,
+  extra: { error?: string | null; notice?: string | null; policyForm?: PolicyForm; policyEdit?: PolicyEdit },
+  code = 200
+): Promise<void> {
   const [policies, servers] = await Promise.all([policiesForActor(status.identifier), listResourceServers()]);
   const names = new Map(servers.map((srv) => [srv.identifier, srv.displayName]));
-  // Targets: every other server, with the scopes a policy may grant (not short-lived, step-up or fresh-sign-in).
+  // Targets: every other server, with the scopes a policy may grant.
   const targets = servers
     .filter((srv) => srv.identifier !== status.identifier)
-    .map((srv) => ({ identifier: srv.identifier, displayName: srv.displayName, delegable: srv.scopes.filter((sc) => !sc.shortLived && !sc.freshSignIn).map((sc) => sc.name) }));
+    .map((srv) => ({ identifier: srv.identifier, displayName: srv.displayName, delegable: srv.scopes.filter(isDelegableScope).map((sc) => sc.name) }));
   const exchangePolicies = policies.map((p) => ({ ...p, targetName: names.get(p.targetResource) ?? null }));
-  render(res, "server", { s: withAge(status), exchangePolicies, targets, policyForm: EMPTY_POLICY_FORM, ...extra }, code);
+  render(res, "server", { s: withAge(status), exchangePolicies, targets, policyForm: EMPTY_POLICY_FORM, policyEdit: null, ...extra }, code);
 }
 
 adminRouter.get("/admin/resource-servers/:id", async (req, res) => {
@@ -499,13 +513,14 @@ adminRouter.post("/admin/resource-servers/:id/exchange-policies/:policyId/update
   if (!status) return;
   const policy = await policyOr404(req, res, status);
   if (!policy) return;
+  const body = bodyOf(req);
   try {
-    const body = bodyOf(req);
     await updatePolicy(policy.id, { actorClientId: field(body, "actor_client_id"), scopes: parseScopes(field(body, "scopes")) }, admin.actor);
     res.redirect(`${back}?notice=policy-saved`);
   } catch (err) {
     if (!(err instanceof ExchangePolicyError || err instanceof FieldTooLongError)) throw err;
-    await renderServer(res, status, { error: err.message }, 400);
+    const policyEdit = { id: policy.id, actorClientId: stringField(body, "actor_client_id") ?? "", scopes: stringField(body, "scopes") ?? "" };
+    await renderServer(res, status, { error: err.message, policyEdit }, 400);
   }
 });
 

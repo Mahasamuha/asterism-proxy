@@ -831,7 +831,7 @@ describe("delegations (token exchange on the user's behalf)", () => {
     withPolicy(policy(["read", "write"]));
     const text = (await consentGet()).text;
     expect(m("exchangePolicy", "findMany").mock.calls.at(-1)![0].where).toEqual({ actorResource: RESOURCE });
-    expect(text).toContain("On your behalf, <strong>Test MCP</strong> can also reach:");
+    expect(text).toMatch(/<strong>[^<]+<\/strong>, through <strong>Test MCP<\/strong>, can also reach on your behalf:/);
     expect(text).toContain("Target MCP — Read target things, Write target things, and share email");
   });
 

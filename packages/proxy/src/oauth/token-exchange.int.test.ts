@@ -3,6 +3,7 @@ import { SignJWT } from "jose";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createVerifier } from "../../../asterism-verify/src/index.js";
 import { cookieClient, csrfFrom, form, type CookieClient } from "../test-helpers/http.js";
+import { deletePolicy } from "./exchange-policy.js";
 import { jwksOf, makeEs256Key, type TestKey } from "../test-helpers/keys.js";
 import { pkce, seedClient, seedResourceServer } from "../test-helpers/seed.js";
 import { TEST_ISSUER_URL } from "../test-helpers/env.js";
@@ -79,6 +80,11 @@ beforeEach(async () => {
   await addPolicy();
 });
 
+const removePolicy = async () => {
+  const policy = await db.prisma.exchangePolicy.findFirstOrThrow();
+  await deletePolicy(policy.id, "test");
+};
+
 const addPolicy = () =>
   db.prisma.exchangePolicy.create({
     data: { actorClientId: ACTOR_CLIENT, actorResource: MODULE_RESOURCE, targetResource: TARGET, scopes: ["relay"], createdBy: "test" },
@@ -145,7 +151,8 @@ async function postFromGrantsPage(browser: CookieClient, path: string): Promise<
   return browser.fetch(`${app.baseUrl}${path}`, { method: "POST", ...form({ csrf_token: csrfFrom(await page.text()) }) });
 }
 
-const targetVerifier = () => createVerifier({ issuer: TEST_ISSUER_URL, audience: TARGET, jwksUri: `${app.baseUrl}/.well-known/jwks.json` });
+const verifierConfig = () => ({ issuer: TEST_ISSUER_URL, audience: TARGET, jwksUri: `${app.baseUrl}/.well-known/jwks.json` });
+const targetVerifier = () => createVerifier({ ...verifierConfig(), allowedActors: [ACTOR_CLIENT] });
 
 describe("token exchange, end to end", () => {
   it("consents, exchanges, verifies at the target, and stops at every revocation", async () => {
@@ -175,6 +182,10 @@ describe("token exchange, end to end", () => {
     expect(principal.scopes).toEqual(["relay"]);
     expect(principal.expiresAt.getTime() - Date.now()).toBeLessThanOrEqual(300_000);
 
+    // A resource server that has not opted in to the actor rejects the delegated token.
+    await expect(createVerifier(verifierConfig()).verify(ok.body["access_token"] as string)).rejects.toMatchObject({ reason: "actor_not_allowed" });
+    await expect(createVerifier({ ...verifierConfig(), allowedActors: ["https://other.example.test/client.json"] }).verify(ok.body["access_token"] as string)).rejects.toMatchObject({ reason: "actor_not_allowed" });
+
     // An exchanged token can't be exchanged again, and the actor must authenticate.
     expect((await exchange(ok.body["access_token"] as string)).body["error"]).toBe("invalid_grant");
     expect((await exchange(accessToken, { client_assertion: "" })).body["error"]).toBe("invalid_client");
@@ -189,19 +200,21 @@ describe("token exchange, end to end", () => {
     const second = await connect(browser);
     expect((await exchange(second.accessToken)).status).toBe(200);
 
-    // Removing the policy stops it; re-adding the policy restores it (the delegation was kept).
-    await db.prisma.exchangePolicy.deleteMany();
+    // Removing the policy stops it and drops the delegations, so re-adding it needs consent again.
+    await removePolicy();
     expect((await exchange(second.accessToken)).body["error"]).toBe("invalid_target");
     await addPolicy();
-    expect((await exchange(second.accessToken)).status).toBe(200);
+    expect(await exchange(second.accessToken)).toMatchObject({ status: 400, body: { error: "invalid_grant", error_description: "consent required" } });
+    const fourth = await connect(browser);
+    expect((await exchange(fourth.accessToken)).status).toBe(200);
 
     // Revoking the grant stops it, even though the subject token is still unexpired.
     expect((await postFromGrantsPage(browser, `/grants/${grant.id}/revoke`)).status).toBe(302);
-    expect(await exchange(second.accessToken)).toMatchObject({ status: 400, body: { error: "invalid_grant" } });
+    expect(await exchange(fourth.accessToken)).toMatchObject({ status: 400, body: { error: "invalid_grant" } });
 
     // Re-approving the revoked grant while the policy is gone must not resurrect
     // the old delegation: restoring the policy afterwards still needs consent.
-    await db.prisma.exchangePolicy.deleteMany();
+    await removePolicy();
     const third = await connect(browser);
     expect(third.consentPage).not.toContain("can also reach");
     expect(await db.prisma.grantDelegation.count()).toBe(0);

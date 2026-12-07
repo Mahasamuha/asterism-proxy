@@ -1046,9 +1046,25 @@ describe("token-exchange policies", () => {
     expect(text).toContain("At least one scope is required.");
   });
 
-  it("asks for confirmation before removing, saying the delegations stay, then removes", async () => {
+  it("keeps what the admin submitted in that policy's edit form on refusal, leaving other policies as stored", async () => {
+    x.policiesForActor.mockResolvedValue([policy(), policy({ id: "pol2", targetResource: "https://other.example.test/mcp", actorClientId: "https://stored.example.test/c.json", scopes: ["stored"] })] as never);
+    x.updatePolicy.mockRejectedValue(new exchange.ExchangePolicyError('Scope "admin" is short-lived or needs a fresh sign-in, so it cannot be delegated.'));
+    const { res, text } = await post(`${SERVER}/exchange-policies/pol1/update`, { actor_client_id: "https://typed.example.test/c.json", scopes: "admin" }, SERVER);
+    expect(res.status).toBe(400);
+    expect(text).toContain('id="pc-pol1" name="actor_client_id" type="text" value="https://typed.example.test/c.json"');
+    expect(text).toContain('id="ps-pol1" name="scopes" type="text" value="admin"');
+    expect(text).toContain('id="pc-pol2" name="actor_client_id" type="text" value="https://stored.example.test/c.json"');
+    expect(text).toContain('id="ps-pol2" name="scopes" type="text" value="stored"');
+  });
+
+  it("says users must consent again, after a save and after a removal", async () => {
+    expect((await open(`${SERVER}?notice=policy-saved`)).text).toContain("users must consent again");
+    expect((await open(`${SERVER}?notice=policy-removed`)).text).toContain("users must consent again");
+  });
+
+  it("asks for confirmation before removing, saying users must consent again, then removes", async () => {
     const { text } = await open(`${SERVER}/exchange-policies/pol1/remove`);
-    expect(text).toContain("delegations stay");
+    expect(text).toContain("must consent again");
     expect(x.deletePolicy).not.toHaveBeenCalled();
     const { res } = await post(`${SERVER}/exchange-policies/pol1/remove`, {}, `${SERVER}/exchange-policies/pol1/remove`);
     expect(res.status).toBe(302);

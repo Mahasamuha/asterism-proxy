@@ -364,6 +364,8 @@ describe("removeResourceServer", () => {
     m("grant", "findMany").mockResolvedValue([]);
     m("grant", "updateMany").mockResolvedValue({ count: 0 });
     m("refreshToken", "updateMany").mockResolvedValue({ count: 0 });
+    m("exchangePolicy", "deleteMany").mockResolvedValue({ count: 0 });
+    m("grantDelegation", "deleteMany").mockResolvedValue({ count: 0 });
   });
 
   it("deletes, audits the policy it had, reloads", async () => {
@@ -371,7 +373,7 @@ describe("removeResourceServer", () => {
     m("resourceServer", "delete").mockResolvedValue({});
     await removeResourceServer(ID, "cli");
     expect(m("resourceServer", "delete").mock.calls[0]![0]).toEqual({ where: { identifier: ID } });
-    expect(auditData()[0]).toMatchObject({ action: "resource-server.remove", before: { releaseClaims: ["email"] }, after: { grantsRevoked: 0, tokensRevoked: 0 } });
+    expect(auditData()[0]).toMatchObject({ action: "resource-server.remove", before: { releaseClaims: ["email"] }, after: { grantsRevoked: 0, tokensRevoked: 0, exchangePoliciesDeleted: 0, delegationsDeleted: 0 } });
     expect(loadRegistry).toHaveBeenCalledOnce();
   });
 
@@ -387,7 +389,18 @@ describe("removeResourceServer", () => {
     expect(m("grant", "updateMany").mock.calls[0]![0]).toEqual({ where: { id: { in: ["g1", "g2", "g3"] }, revokedAt: null }, data: { revokedAt: expect.any(Date) } });
     expect(m("refreshToken", "updateMany").mock.calls[0]![0].where).toEqual({ grantId: { in: ["g1", "g2", "g3"] }, revokedAt: null });
     expect(m("refreshToken", "updateMany").mock.calls[1]![0]).toEqual({ where: { resource: ID, revokedAt: null }, data: { revokedAt: expect.any(Date) } });
-    expect(auditData()[0]).toMatchObject({ action: "resource-server.remove", after: { grantsRevoked: 3, tokensRevoked: 5 } });
+    expect(auditData()[0]).toMatchObject({ action: "resource-server.remove", after: { grantsRevoked: 3, tokensRevoked: 5, exchangePoliciesDeleted: 0, delegationsDeleted: 0 } });
+  });
+
+  it("deletes exchange policies naming it as actor or target, and delegations to it, and audits the counts", async () => {
+    m("resourceServer", "findUnique").mockResolvedValue(serverRow());
+    m("resourceServer", "delete").mockResolvedValue({});
+    m("exchangePolicy", "deleteMany").mockResolvedValue({ count: 2 });
+    m("grantDelegation", "deleteMany").mockResolvedValue({ count: 7 });
+    await removeResourceServer(ID, "cli");
+    expect(m("exchangePolicy", "deleteMany").mock.calls[0]![0]).toEqual({ where: { OR: [{ actorResource: ID }, { targetResource: ID }] } });
+    expect(m("grantDelegation", "deleteMany").mock.calls[0]![0]).toEqual({ where: { targetResource: ID } });
+    expect(auditData()[0]).toMatchObject({ action: "resource-server.remove", after: { exchangePoliciesDeleted: 2, delegationsDeleted: 7 } });
   });
 
   it("an unknown server revokes nothing", async () => {
@@ -457,6 +470,8 @@ describe("registry change notification", () => {
     m("grant", "findMany").mockResolvedValue([]);
     m("grant", "updateMany").mockResolvedValue({ count: 0 });
     m("refreshToken", "updateMany").mockResolvedValue({ count: 0 });
+    m("exchangePolicy", "deleteMany").mockResolvedValue({ count: 0 });
+    m("grantDelegation", "deleteMany").mockResolvedValue({ count: 0 });
     m("resourceServer", "findUnique").mockResolvedValue(serverRow());
     m("resourceServer", "delete").mockResolvedValue({});
     expect(await events(() => removeResourceServer(ID, "cli"))).toEqual(["tx:begin", NOTIFY, "tx:end", "reload"]);

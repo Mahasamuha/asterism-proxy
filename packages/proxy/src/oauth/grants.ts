@@ -214,7 +214,12 @@ grantsRouter.post("/grants/:id/delegations/:delegationId/revoke", async (req: Re
     return;
   }
 
-  await prisma.grantDelegation.delete({ where: { id: delegation.id } });
+  // deleteMany, not delete: a double-submit finds the row already gone, which is success, not a 500.
+  const { count } = await prisma.grantDelegation.deleteMany({ where: { id: delegation.id, grantId } });
+  if (count === 0) {
+    res.redirect("/grants");
+    return;
+  }
 
   log.info({ userId, grantId, delegationId: delegation.id, targetResource: delegation.targetResource }, "Delegation revoked");
   res.redirect("/grants");

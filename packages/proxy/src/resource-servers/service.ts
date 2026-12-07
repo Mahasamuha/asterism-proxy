@@ -473,7 +473,10 @@ export interface RemoveResult {
 
 /** Hard delete, policy included, and revokes every grant and refresh token for
  * the server in the same transaction (the same two writes as adding a client to
- * the denylist). Re-approving the identifier later therefore starts from nothing:
+ * the denylist). Token-exchange state goes too: policies naming the server as
+ * actor or target, and users' delegations to it (rows on grants for other
+ * resources, so the grant revoke does not reach them); their counts are in the
+ * audit row only. Re-approving the identifier later therefore starts from nothing:
  * old grants are not revived under whatever policy the new row has. Disable
  * (updateResourceServer) is the reversible operation. */
 export async function removeResourceServer(identifier: string, actor: string): Promise<RemoveResult> {
@@ -486,8 +489,16 @@ export async function removeResourceServer(identifier: string, actor: string): P
     // not reached by the grant-based revoke; the old code revoked every live
     // token for the resource, so keep doing that.
     const strays = await tx.refreshToken.updateMany({ where: { resource: identifier, revokedAt: null }, data: { revokedAt: now } });
+    const policies = await tx.exchangePolicy.deleteMany({ where: { OR: [{ actorResource: identifier }, { targetResource: identifier }] } });
+    const delegations = await tx.grantDelegation.deleteMany({ where: { targetResource: identifier } });
     const result = { grantsRevoked: g.grants, tokensRevoked: g.tokens + strays.count };
-    await writeAudit(tx, { actor, action: "resource-server.remove", target: identifier, before: policyOf(before), after: result });
+    await writeAudit(tx, {
+      actor,
+      action: "resource-server.remove",
+      target: identifier,
+      before: policyOf(before),
+      after: { ...result, exchangePoliciesDeleted: policies.count, delegationsDeleted: delegations.count },
+    });
     await notifyRegistryChanged(tx);
     return result;
   });

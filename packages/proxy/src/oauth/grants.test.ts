@@ -297,6 +297,7 @@ describe("POST /grants/:id/delegations/:delegationId/revoke", () => {
   beforeEach(() => {
     m("grant", "findMany").mockResolvedValue([{ id: "g1", clientId: CLIENT_ID, resource: RESOURCE, scopes: ["read"], grantedAt: new Date(), delegations: [] }]);
     m("grantDelegation", "findUnique").mockResolvedValue(delegation());
+    m("grantDelegation", "deleteMany").mockResolvedValue({ count: 1 });
   });
   async function post(csrf: "valid" | "wrong" | "none" = "valid", path = "/grants/g1/delegations/d1/revoke") {
     const client = cookieClient();
@@ -309,21 +310,28 @@ describe("POST /grants/:id/delegations/:delegationId/revoke", () => {
     const r = await post();
     expect(r.status).toBe(302);
     expect(r.headers.get("location")).toBe("/grants");
-    expect(m("grantDelegation", "delete")).toHaveBeenCalledWith({ where: { id: "d1" } });
+    expect(m("grantDelegation", "deleteMany")).toHaveBeenCalledWith({ where: { id: "d1", grantId: "g1" } });
     expect(m("grant", "updateMany")).not.toHaveBeenCalled();
+  });
+
+  it("a double-submit (delete count 0) is treated as already done, not a 500", async () => {
+    m("grantDelegation", "deleteMany").mockResolvedValue({ count: 0 });
+    const r = await post();
+    expect(r.status).toBe(302);
+    expect(r.headers.get("location")).toBe("/grants");
   });
 
   it("requires a session", async () => {
     session.mockResolvedValue(null);
     const r = await postForm(app.baseUrl, "/grants/g1/delegations/d1/revoke", { csrf_token: "x" });
     expect(r.status).toBe(401);
-    expect(m("grantDelegation", "delete")).not.toHaveBeenCalled();
+    expect(m("grantDelegation", "deleteMany")).not.toHaveBeenCalled();
   });
 
   it.each([["wrong"], ["none"]] as const)("a bad CSRF token (%s) is refused and deletes nothing", async (kind) => {
     const r = await post(kind);
     expect(r.status).toBe(403);
-    expect(m("grantDelegation", "delete")).not.toHaveBeenCalled();
+    expect(m("grantDelegation", "deleteMany")).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -334,7 +342,7 @@ describe("POST /grants/:id/delegations/:delegationId/revoke", () => {
     m("grantDelegation", "findUnique").mockResolvedValue(row);
     const r = await post();
     expect(r.status).toBe(404);
-    expect(m("grantDelegation", "delete")).not.toHaveBeenCalled();
+    expect(m("grantDelegation", "deleteMany")).not.toHaveBeenCalled();
   });
 });
 

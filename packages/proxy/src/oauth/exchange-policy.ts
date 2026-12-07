@@ -1,8 +1,10 @@
 import { prisma } from "../db.js";
 import { writeAudit } from "../admin/audit.js";
 import { isCanonicalClientIdUrl } from "../clients/cimd.js";
+import { isDelegableScope } from "../delegable-scope.js";
 import { lookupResourceServer } from "../resource-registry.js";
-import type { ExchangePolicy } from "../generated/prisma/client.js";
+import { prismaErrorCode } from "../resource-servers/service.js";
+import type { ExchangePolicy, Prisma } from "../generated/prisma/client.js";
 
 export class ExchangePolicyError extends Error {}
 
@@ -34,7 +36,7 @@ export function validatePolicyInput(actorResource: string, targetResource: strin
     if (!declared) {
       throw new ExchangePolicyError(`Scope "${name}" is not declared by ${targetResource}.`);
     }
-    if (declared.shortLived || declared.freshSignIn) {
+    if (!isDelegableScope(declared)) {
       throw new ExchangePolicyError(`Scope "${name}" is short-lived or needs a fresh sign-in, so it cannot be delegated.`);
     }
   }
@@ -81,14 +83,24 @@ export async function createPolicy(input: PolicyInput, actor: string): Promise<E
     });
   } catch (err) {
     // The unique (actorResource, targetResource) index: P2002 is Prisma's unique-constraint code.
-    if (typeof err === "object" && err !== null && (err as { code?: unknown }).code === "P2002") {
+    if (prismaErrorCode(err) === "P2002") {
       throw new ExchangePolicyError("A policy already exists for this actor and target. Edit or remove it instead.");
     }
     throw err;
   }
 }
 
-/** Replaces the actor client id and scopes of one policy; the actor and target stay. */
+// Users consented to one specific actor and scope set. A changed or removed
+// policy therefore needs fresh consent, and delete-then-re-add must not be a way
+// around that, so both delete every delegation for the (actor, target) pair in
+// the same transaction. Returns the count, for the audit row.
+async function deleteDelegationsFor(tx: Prisma.TransactionClient, actorResource: string, targetResource: string): Promise<number> {
+  const { count } = await tx.grantDelegation.deleteMany({ where: { targetResource, grant: { resource: actorResource } } });
+  return count;
+}
+
+/** Replaces the actor client id and scopes of one policy; the actor and target
+ * stay. Users' delegations for the pair are deleted: they must consent again. */
 export async function updatePolicy(id: string, changes: { actorClientId: string; scopes: string[] }, actor: string): Promise<void> {
   validateActorClientId(changes.actorClientId);
   await prisma.$transaction(async (tx) => {
@@ -99,17 +111,19 @@ export async function updatePolicy(id: string, changes: { actorClientId: string;
     // updateMany, not update: a concurrent delete is a count of 0, not a Prisma P2025.
     const { count } = await tx.exchangePolicy.updateMany({ where: { id }, data: { actorClientId: after.actorClientId, scopes: after.scopes } });
     if (count === 0) throw new ExchangePolicyError("That policy no longer exists.");
-    await writeAudit(tx, { actor, action: "exchange_policy.update", target: auditTargetOf(after), before: snapshotOf(before), after: snapshotOf(after) });
+    const delegationsDeleted = await deleteDelegationsFor(tx, after.actorResource, after.targetResource);
+    await writeAudit(tx, { actor, action: "exchange_policy.update", target: auditTargetOf(after), before: snapshotOf(before), after: { ...snapshotOf(after), delegationsDeleted } });
   });
 }
 
-/** Deletes the policy only. Users' GrantDelegation rows stay: inert without a policy, live again if it is re-added. */
+/** Deletes the policy and users' delegations for the pair (they must consent again if a policy is re-added). */
 export async function deletePolicy(id: string, actor: string): Promise<void> {
   await prisma.$transaction(async (tx) => {
     const before = await tx.exchangePolicy.findUnique({ where: { id } });
     if (!before) throw new ExchangePolicyError("That policy no longer exists.");
     const { count } = await tx.exchangePolicy.deleteMany({ where: { id } });
     if (count === 0) throw new ExchangePolicyError("That policy no longer exists.");
-    await writeAudit(tx, { actor, action: "exchange_policy.delete", target: auditTargetOf(before), before: snapshotOf(before) });
+    const delegationsDeleted = await deleteDelegationsFor(tx, before.actorResource, before.targetResource);
+    await writeAudit(tx, { actor, action: "exchange_policy.delete", target: auditTargetOf(before), before: snapshotOf(before), after: { delegationsDeleted } });
   });
 }

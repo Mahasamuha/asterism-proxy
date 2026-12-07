@@ -82,9 +82,12 @@ describe("policy writes", () => {
   it("update re-validates, changes scopes and client id, and audits before and after", async () => {
     m("exchangePolicy", "findUnique").mockResolvedValue(stored);
     m("exchangePolicy", "updateMany").mockResolvedValue({ count: 1 });
+    m("grantDelegation", "deleteMany").mockResolvedValue({ count: 4 });
     await updatePolicy("p1", { actorClientId: "https://other.example.test/c.json", scopes: ["read", "write"] }, "user:u1");
     expect(m("exchangePolicy", "updateMany").mock.calls[0]![0]).toEqual({ where: { id: "p1" }, data: { actorClientId: "https://other.example.test/c.json", scopes: ["read", "write"] } });
-    expect(auditOf("exchange_policy.update")).toMatchObject({ before: input, after: { ...input, actorClientId: "https://other.example.test/c.json", scopes: ["read", "write"] } });
+    expect(auditOf("exchange_policy.update")).toMatchObject({ before: input, after: { ...input, actorClientId: "https://other.example.test/c.json", scopes: ["read", "write"], delegationsDeleted: 4 } });
+    // Users consented to the old actor and scopes: every delegation for the pair goes.
+    expect(m("grantDelegation", "deleteMany").mock.calls[0]![0]).toEqual({ where: { targetResource: RESOURCE, grant: { resource: ACTOR } } });
   });
 
   it("update refuses a step-up scope and a missing policy", async () => {
@@ -96,20 +99,21 @@ describe("policy writes", () => {
     expect(m("adminAuditLog", "create")).not.toHaveBeenCalled();
   });
 
-  it("delete removes only the policy and audits the before snapshot", async () => {
+  it("delete removes the policy and the pair's delegations, and audits the before snapshot and the count", async () => {
     m("exchangePolicy", "findUnique").mockResolvedValue(stored);
     m("exchangePolicy", "deleteMany").mockResolvedValue({ count: 1 });
+    m("grantDelegation", "deleteMany").mockResolvedValue({ count: 2 });
     await deletePolicy("p1", "user:u1");
     expect(m("exchangePolicy", "deleteMany").mock.calls[0]![0]).toEqual({ where: { id: "p1" } });
-    expect(m("grantDelegation", "deleteMany")).not.toHaveBeenCalled();
-    expect(auditOf("exchange_policy.delete")).toMatchObject({ before: input });
-    expect(auditOf("exchange_policy.delete")!.after).toBeUndefined();
+    expect(m("grantDelegation", "deleteMany").mock.calls[0]![0]).toEqual({ where: { targetResource: RESOURCE, grant: { resource: ACTOR } } });
+    expect(auditOf("exchange_policy.delete")).toMatchObject({ before: input, after: { delegationsDeleted: 2 } });
   });
 
   it("delete of a vanished policy is an error and writes no audit row", async () => {
     m("exchangePolicy", "findUnique").mockResolvedValue(stored);
     m("exchangePolicy", "deleteMany").mockResolvedValue({ count: 0 });
     await expect(deletePolicy("p1", "cli")).rejects.toThrow(/no longer exists/);
+    expect(m("grantDelegation", "deleteMany")).not.toHaveBeenCalled();
     expect(m("adminAuditLog", "create")).not.toHaveBeenCalled();
   });
 });

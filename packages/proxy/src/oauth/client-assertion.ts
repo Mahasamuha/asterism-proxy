@@ -248,6 +248,12 @@ export interface ClientAuthResult {
   errorDescription?: string;
 }
 
+/** The client's declared token_endpoint_auth_method, "none" when absent. */
+export function authMethodOf(client: OauthClient): string {
+  const method = (client.metadata as Record<string, unknown> | null)?.["token_endpoint_auth_method"];
+  return typeof method === "string" ? method : "none";
+}
+
 /** Public clients (token_endpoint_auth_method: none) pass through
  * unconditionally. Confidential clients (private_key_jwt) must present a
  * verifying client_assertion — checked here, before the caller consumes
@@ -255,9 +261,8 @@ export interface ClientAuthResult {
  * something a legitimate follow-up attempt could still use. */
 export async function authenticateConfidentialClient(client: OauthClient, body: Record<string, unknown>): Promise<ClientAuthResult> {
   const metadata = client.metadata as Record<string, unknown>;
-  const authMethod = typeof metadata["token_endpoint_auth_method"] === "string" ? metadata["token_endpoint_auth_method"] : "none";
 
-  if (authMethod !== "private_key_jwt") {
+  if (authMethodOf(client) !== "private_key_jwt") {
     return { ok: true };
   }
 

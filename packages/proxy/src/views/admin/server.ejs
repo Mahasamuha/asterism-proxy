@@ -92,13 +92,14 @@
     <%- include('../partials/empty', { title: 'No exchange policies', text: 'This server cannot exchange tokens for any other server.' }) %>
     <% } else { %>
     <% exchangePolicies.forEach(function (p) { %>
+    <% const edit = policyEdit && policyEdit.id === p.id ? policyEdit : null; %>
     <form method="POST" action="/admin/resource-servers/<%= s.id %>/exchange-policies/<%= p.id %>/update" class="card">
       <input type="hidden" name="csrf_token" value="<%= csrfToken %>">
       <p>Target: <strong><%= p.targetName || 'unregistered server' %></strong> <code><%= p.targetResource %></code></p>
       <label for="pc-<%= p.id %>">Actor client id</label>
-      <input id="pc-<%= p.id %>" name="actor_client_id" type="text" value="<%= p.actorClientId %>" required>
+      <input id="pc-<%= p.id %>" name="actor_client_id" type="text" value="<%= edit ? edit.actorClientId : p.actorClientId %>" required>
       <label for="ps-<%= p.id %>">Scopes (space-separated)</label>
-      <input id="ps-<%= p.id %>" name="scopes" type="text" value="<%= p.scopes.join(' ') %>" required>
+      <input id="ps-<%= p.id %>" name="scopes" type="text" value="<%= edit ? edit.scopes : p.scopes.join(' ') %>" required>
       <div class="actions">
         <button type="submit">save policy</button>
         <a class="ghost" href="/admin/resource-servers/<%= s.id %>/exchange-policies/<%= p.id %>/remove">remove →</a>

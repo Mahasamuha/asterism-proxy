@@ -263,7 +263,7 @@ describe("token-exchange policies", () => {
   const create = (jar: CookieClient, over: Record<string, string> = {}) =>
     post(jar, page(), `${page()}/exchange-policies/create`, { target_resource: ID, actor_client_id: CLIENT, scopes: "relay", ...over });
 
-  it("an admin adds, edits and removes a policy; each change is audited and users' delegations survive removal", async () => {
+  it("an admin adds, edits and removes a policy; each change is audited and deletes users' delegations", async () => {
     const jar = await adminJar();
     const userId = (await prisma.localUser.findFirstOrThrow({ where: { username: "root" } })).userId;
 
@@ -277,23 +277,26 @@ describe("token-exchange policies", () => {
     expect(html).toContain("Relay");
     expect(html).toContain(CLIENT);
 
-    const updated = await post(jar, page(), `${page()}/exchange-policies/${row.id}/update`, { actor_client_id: "https://module.example.test/other.json", scopes: "relay" });
-    expect(updated.status).toBe(302);
-    expect((await prisma.exchangePolicy.findUniqueOrThrow({ where: { id: row.id } })).actorClientId).toBe("https://module.example.test/other.json");
-
-    // A delegation row for this target, to show removal leaves it alone.
+    // A delegation row for this target: editing or removing the policy deletes it, so users consent again.
     const user = await prisma.user.findFirstOrThrow({});
     const client = await seedClient({ clientId: CLIENT });
     const grant = await seedGrant({ userId: user.id, clientId: client.clientId, resource: ACTOR });
-    await prisma.grantDelegation.create({ data: { grantId: grant.id, targetResource: ID, scopes: ["relay"] } });
+    const delegate = () => prisma.grantDelegation.create({ data: { grantId: grant.id, targetResource: ID, scopes: ["relay"] } });
+    await delegate();
 
+    const updated = await post(jar, page(), `${page()}/exchange-policies/${row.id}/update`, { actor_client_id: "https://module.example.test/other.json", scopes: "relay" });
+    expect(updated.status).toBe(302);
+    expect((await prisma.exchangePolicy.findUniqueOrThrow({ where: { id: row.id } })).actorClientId).toBe("https://module.example.test/other.json");
+    expect(await prisma.grantDelegation.count()).toBe(0);
+
+    await delegate();
     const confirm = await (await jar.fetch(url(`${page()}/exchange-policies/${row.id}/remove`))).text();
-    expect(confirm).toContain("delegations stay");
+    expect(confirm).toContain("must consent again");
     expect(await prisma.exchangePolicy.count()).toBe(1);
     const removed = await post(jar, `${page()}/exchange-policies/${row.id}/remove`, `${page()}/exchange-policies/${row.id}/remove`, {});
     expect(removed.status).toBe(302);
     expect(await prisma.exchangePolicy.count()).toBe(0);
-    expect(await prisma.grantDelegation.count()).toBe(1);
+    expect(await prisma.grantDelegation.count()).toBe(0);
 
     const audits = await prisma.adminAuditLog.findMany({ where: { action: { startsWith: "exchange_policy." } }, orderBy: { at: "asc" } });
     expect(audits.map((a) => a.action)).toEqual(["exchange_policy.create", "exchange_policy.update", "exchange_policy.delete"]);

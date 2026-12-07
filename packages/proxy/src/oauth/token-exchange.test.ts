@@ -4,7 +4,10 @@ import { CLIENT_ID, OTHER_RESOURCE, RESOURCE, clientRow, createPrismaMock, postF
 
 vi.mock("../db.js", async () => ({ prisma: (await import("../test-helpers/oauth-harness.js")).createPrismaMock() }));
 vi.mock("../resource-registry.js", async () => (await import("../test-helpers/oauth-harness.js")).fakeResourceRegistry());
-vi.mock("./client-assertion.js", () => ({ authenticateClient: vi.fn() }));
+vi.mock("./client-assertion.js", async () => ({
+  authenticateClient: vi.fn(),
+  authMethodOf: (await vi.importActual<typeof import("./client-assertion.js")>("./client-assertion.js")).authMethodOf,
+}));
 vi.mock("../identity/user-status.js", () => ({ isUserActive: vi.fn() }));
 vi.mock("./exchange-policy.js", () => ({ findPolicy: vi.fn() }));
 vi.mock("../crypto/refresh-token.js", () => ({ permittedScopes: vi.fn() }));
@@ -16,6 +19,7 @@ vi.mock("../crypto/signing-keys.js", () => ({
 }));
 
 import { prisma } from "../db.js";
+import { lookupResourceServer } from "../resource-registry.js";
 import { authenticateClient } from "./client-assertion.js";
 import { isUserActive } from "../identity/user-status.js";
 import { findPolicy } from "./exchange-policy.js";
@@ -57,7 +61,13 @@ beforeAll(async () => {
 });
 afterAll(() => app.close());
 
+// The registry mock hands out one mutable object; tests that change the target's registry state get it back here.
+const targetServer = () => lookupResourceServer(TARGET)!;
+const writeScope = () => targetServer().scopes.find((sc) => sc.name === "write")!;
+
 beforeEach(() => {
+  targetServer().releaseClaims = [];
+  writeScope().shortLived = false;
   db.reset();
   authenticate.mockReset().mockResolvedValue(
     clientRow({ clientId: ACTOR_CLIENT, metadata: { token_endpoint_auth_method: "private_key_jwt", grant_types: [GRANT_TYPE] } }) as never,
@@ -110,9 +120,15 @@ describe("token exchange: parameters", () => {
     expect(authenticate).not.toHaveBeenCalled();
   });
 
-  it("an unregistered target -> invalid_target", async () => {
-    await expectRefused(await exchange({ resource: "https://nowhere.example.test" }), "invalid_target");
-    expect(authenticate).not.toHaveBeenCalled();
+  it("an unregistered target with an unauthenticated client -> invalid_client: registration is not probeable", async () => {
+    authenticate.mockRejectedValue(new OAuthError("invalid_client", "Client could not be resolved"));
+    await expectRefused(await exchange({ resource: "https://nowhere.example.test" }), "invalid_client");
+    expect(authenticate).toHaveBeenCalled();
+  });
+
+  it("an unregistered target with an authenticated client -> invalid_target, described like a policy refusal", async () => {
+    await expectRefused(await exchange({ resource: "https://nowhere.example.test" }), "invalid_target", "This client may not exchange for that resource");
+    expect(verify).not.toHaveBeenCalled();
   });
 
   it("accepts audience in place of resource, and a matching pair", async () => {
@@ -253,6 +269,17 @@ describe("token exchange: scopes", () => {
     expect(r.json["scope"]).toBe("read write");
   });
 
+  it("a scope marked short-lived in the registry after consent is not issued", async () => {
+    // Delegation and policy both still hold "write", but it is no longer delegable.
+    writeScope().shortLived = true;
+    const r = await exchange();
+    expect(r.status).toBe(200);
+    expect(permitted).toHaveBeenCalledWith(TARGET, "u1", ["read"]);
+    expect(mint).toHaveBeenCalledWith(expect.objectContaining({ scopes: ["read"] }));
+    mint.mockClear();
+    await expectRefused(await exchange({ scope: "write" }), "invalid_scope");
+  });
+
   it("with scope, issues the requested subset once each, ignoring the subject token's own scope", async () => {
     const r = await exchange({ scope: "write write" });
     expect(r.status).toBe(200);
@@ -292,6 +319,23 @@ describe("token exchange: issuance", () => {
     permitted.mockResolvedValue(["read", "gone"]);
     mint.mockResolvedValue({ accessToken: "exchanged.jwt", expiresIn: 300, scopes: ["read"] });
     expect((await exchange()).json["scope"]).toBe("read");
+  });
+
+  it("an empty minted scope is refused and the token is not returned", async () => {
+    mint.mockResolvedValue({ accessToken: "exchanged.jwt", expiresIn: 300, scopes: [] });
+    const r = await exchange();
+    expect(r.status).toBe(400);
+    expect(r.json["error"]).toBe("invalid_scope");
+    expect(r.json["error_description"]).toBe("No scope is available for this exchange");
+    expect(r.json).not.toHaveProperty("access_token");
+    expect(counter).toHaveBeenCalledWith("token_exchange_total", { outcome: "invalid_scope" });
+  });
+
+  it("releases only claims the target registers and the user consented to", async () => {
+    targetServer().releaseClaims = ["email", "name"];
+    m("grantDelegation", "findUnique").mockResolvedValue({ scopes: ["read"], releasedClaims: ["email", "phone"] });
+    expect((await exchange()).status).toBe(200);
+    expect(mint).toHaveBeenCalledWith(expect.objectContaining({ releaseClaims: ["email"] }));
   });
 
   it("a target that left the registry between checks -> invalid_target", async () => {

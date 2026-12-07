@@ -40,8 +40,10 @@ export interface MintedAccessToken {
   scopes: string[];
 }
 
-/** Mints an MCP access token per §5. Shared by T14 (authorization_code) and
- * T17 (device code) — both grants produce the exact same token shape. */
+/** Mints an MCP access token per §5. Used by every grant (authorization code,
+ * refresh, device code, token exchange). Token exchange additionally sets `act`
+ * (the actor) and caps the lifetime via `maxTtlSeconds`. Returns the scopes
+ * actually minted, which may be fewer than requested. */
 export async function mintAccessToken(params: MintAccessTokenParams): Promise<MintedAccessToken> {
   // Requirement 2 (§1): exactly one audience, always a string. This is a
   // runtime guard, not just a type annotation — fail loudly rather than
