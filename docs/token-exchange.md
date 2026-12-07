@@ -9,8 +9,8 @@ not to the upstream.
 ## How it works
 
 1. A user connects a client (e.g. claude.ai) to the actor's resource. The
-   consent page lists, under "On your behalf, ... can also reach", every
-   upstream the operator allows for that actor. Approving records one
+   consent page lists, under "<client>, through <actor>, can also reach on
+   your behalf", every upstream the operator allows for that actor. Approving records one
    *delegation* per upstream on the user's grant.
 2. The actor receives the user's access token (`aud` = the actor's resource)
    and POSTs it to `/oauth/token`:
@@ -32,12 +32,15 @@ not to the upstream.
    refresh token; the actor exchanges again from a fresh subject token.
 
 Resource servers using `@mahasamuha/asterism-verify` 0.4.0 or later see the
-actor as `principal.actor`.
+actor as `principal.actor`. Delegated tokens are opt-in: asterism-verify rejects
+any token with an `act` claim (reason `actor_not_allowed`) unless the verifier is
+configured with `allowedActors: ["<actor client id>"]`.
 
 ## What every exchange checks
 
 The actor client authenticates with `private_key_jwt` and declares the grant
-type; the subject token is one Asterism signed (`typ: at+jwt`), unexpired,
+type; the optional `requested_token_type` must be the access-token type
+(`urn:ietf:params:oauth:token-type:access_token`); the subject token is one Asterism signed (`typ: at+jwt`), unexpired,
 with at least 30 seconds left and no `act` claim (no chains); an operator
 policy exists for (subject's audience, target) naming this actor; the user's
 grant behind the subject token is live and the user active; the user has a
@@ -62,7 +65,8 @@ already issued stay valid until they expire (at most 5 minutes).
    }
    ```
 
-   It must not list `redirect_uris` (it never runs `/oauth/authorize`).
+   It must omit `redirect_uris` (or leave it empty), and the same for
+   `response_types`; it never runs `/oauth/authorize`.
    Public clients cannot be actors.
 3. **Add a policy**: admin UI, the actor's resource-server page, "Token
    exchange". Pick the target, enter the actor's client id (canonical https
@@ -71,11 +75,11 @@ already issued stay valid until they expire (at most 5 minutes).
    (`exchange_policy.create|update|delete`).
 4. **Users reconnect.** Existing grants have no delegations; until a user
    goes through consent again, the exchange answers
-   `invalid_grant` / `consent required`. Widening a policy's scopes likewise
-   reaches users only on their next consent.
+   `invalid_grant` / `consent required`.
 
-Removing a policy is the off switch. Users' delegations are kept but do
-nothing; re-adding the policy brings them back.
+Editing or removing a policy deletes the users' delegations for it, so users
+must consent again after any change (including after re-adding a removed
+policy). Removing a policy is the off switch.
 
 ## Contract for actors
 
@@ -89,7 +93,8 @@ nothing; re-adding the policy brings them back.
 - **`consent required`:** the user has no delegation for that target. Tell the
   user to reconnect the client to the actor.
 - **`invalid_target`:** no policy for this actor and target (or the target is
-  not registered). An operator problem, not a user one.
+  not registered; the two are indistinguishable). An operator problem, not a
+  user one.
 
 ## Errors
 
@@ -99,5 +104,5 @@ nothing; re-adding the policy brings them back.
 | `invalid_client` | Client unknown or assertion failed. |
 | `unauthorized_client` | Not a `private_key_jwt` client, or the grant type isn't in its metadata. |
 | `invalid_grant` | Subject token invalid, expired, delegated, or near expiry; grant revoked; user deactivated; no delegation (`consent required`). |
-| `invalid_target` | Target not registered, or no policy for this actor and target. |
+| `invalid_target` | Refused after client authentication, with the same "This client may not exchange for that resource" description whether the target is unregistered or has no policy for this actor. |
 | `invalid_scope` | Requested scope outside what is allowed, or nothing allowed. |

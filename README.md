@@ -36,9 +36,10 @@ It was extracted from the authorization server in [Constellation](https://github
   - Refresh-token rotation with reuse detection.
   - The device authorization grant. Every client's metadata `grant_types` must include `urn:ietf:params:oauth:grant-type:device_code` to use it (CIMD documents must declare it); registered clients cannot use it.
   - `private_key_jwt` client authentication.
+  - RFC 8693 token exchange, so an MCP server can act for a user against an upstream resource server. It needs an operator policy and the user's consent; see [docs/token-exchange.md](docs/token-exchange.md).
   - Consent per (user, client, resource).
   - Revocation through `/grants` and RFC 7009.
-- **Short-lived JWTs.** Access tokens last 15 minutes, or 5 minutes when a granted scope is marked short-lived (operator policy per scope; currently `admin`). Signing uses ES256, with key rotation built in.
+- **Short-lived JWTs.** Access tokens last 15 minutes, or 5 minutes when a granted scope is marked short-lived (operator policy per scope; currently `admin`). Exchanged tokens last at most 5 minutes and never outlive the token they were exchanged from. Signing uses ES256, with key rotation built in.
 - **Identity.** OIDC federation to your IdP is the default. Minimal local accounts are available for people who don't run an OIDC provider.
 - **Operations.**
   - `/health` and `/ready` endpoints.
