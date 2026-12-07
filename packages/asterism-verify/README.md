@@ -34,7 +34,7 @@ const verifier = createVerifier({
 
 try {
   const principal = await verifier.verify(token);
-  // principal: { subject, clientId, scopes, expiresAt, claims }
+  // principal: { subject, clientId, scopes, expiresAt, claims, actor? }
 } catch (err) {
   if (err instanceof TokenValidationError) console.warn(err.reason);
   throw err;
@@ -68,9 +68,17 @@ On success the middleware sets `req.principal`; type the request as `Authenticat
 
 ## Identity claims
 
-`principal.claims` holds every payload claim except the registered/protocol ones (`iss`, `sub`, `aud`, `exp`, `nbf`, `iat`, `jti`, `client_id`, `scope`), for example `email`, `groups` or `constellation_username` when the proxy releases them to your server. It is always present (an empty object when there are none). Values are passed through as-is; validate their shape yourself.
+`principal.claims` holds every payload claim except the registered/protocol ones (`iss`, `sub`, `aud`, `exp`, `nbf`, `iat`, `jti`, `client_id`, `scope`, `act`), for example `email`, `groups` or `constellation_username` when the proxy releases them to your server. It is always present (an empty object when there are none). Values are passed through as-is; validate their shape yourself.
 
 It is a fresh plain object per call. Keys named `__proto__`, `constructor` and `prototype` are dropped, so a hostile payload can't tamper with prototypes downstream.
+
+## Delegated tokens
+
+A token issued by RFC 8693 token exchange carries an `act` claim, which the verifier surfaces as `principal.actor`: `{ sub }`, the client acting on the user's behalf. `principal.subject` is still the user, and `principal.clientId` is the user's original client, not the actor. `actor` is undefined for ordinary tokens. Only `actor.sub` is read; nested `act` chains are ignored, and a malformed `act` yields no `actor` (it never appears in `claims` either way).
+
+```ts
+if (principal.actor) throw new Error(`delegated call via ${principal.actor.sub} refused`); // or just log it
+```
 
 ## Advertising scopes
 

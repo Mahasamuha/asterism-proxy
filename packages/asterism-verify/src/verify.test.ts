@@ -74,6 +74,37 @@ describe("verify: accepted token", () => {
   });
 });
 
+describe("verify: delegated tokens (act claim)", () => {
+  it("P0 surfaces act.sub as actor and keeps act out of claims", async () => {
+    const principal = await createVerifier(config()).verify(await sign(key, claims({ act: { sub: "actor-client", act: { sub: "nested" }, extra: 1 }, email: "a@b.test" })));
+    expect(principal.actor).toEqual({ sub: "actor-client" });
+    expect(principal.subject).toBe("user-1");
+    expect(principal.clientId).toBe("client-1");
+    expect(principal.claims).toEqual({ email: "a@b.test" });
+  });
+
+  it("P0 a malformed act sets no actor, does not throw, and stays out of claims", async () => {
+    const v = createVerifier(config());
+    for (const act of ["actor-client", ["actor-client"], [{ sub: "actor-client" }], {}, { sub: 7 }, { sub: "" }, { sub: null }, { act: { sub: "x" } }, 5, true]) {
+      const principal = await v.verify(await sign(key, claims({ act })));
+      expect(principal.actor).toBeUndefined();
+      expect("actor" in principal).toBe(false);
+      expect(principal.claims).toEqual({});
+    }
+  });
+
+  it("P0 a null act sets no actor", async () => {
+    const principal = await createVerifier(config()).verify(await sign(key, claims({ act: null })));
+    expect("actor" in principal).toBe(false);
+    expect(principal.claims).toEqual({});
+  });
+
+  it("P1 no act leaves the result unchanged", async () => {
+    const principal = await createVerifier(config()).verify(await sign(key, claims()));
+    expect(Object.keys(principal).sort()).toEqual(["claims", "clientId", "expiresAt", "scopes", "subject"]);
+  });
+});
+
 describe("verify: audience", () => {
   it("P0 a different single audience is invalid_audience", async () => {
     expect(await reasonOf(createVerifier(config()).verify(await sign(key, claims({ aud: "https://other.example.test" }))))).toBe("invalid_audience");

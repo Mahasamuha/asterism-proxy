@@ -23,7 +23,8 @@ import {
 } from "./index.js";
 
 expectTypeOf<VerifierConfig>().toEqualTypeOf<{ issuer: string; audience: string; jwksUri?: string; maxStaleMs?: number }>();
-expectTypeOf<Principal>().toEqualTypeOf<{ subject: string; clientId: string; scopes: string[]; expiresAt: Date; claims: Record<string, unknown> }>();
+expectTypeOf<Principal>().toEqualTypeOf<{ subject: string; clientId: string; scopes: string[]; expiresAt: Date; actor?: { sub: string }; claims: Record<string, unknown> }>();
+expectTypeOf<Principal["actor"]>().toEqualTypeOf<{ sub: string } | undefined>();
 
 // Adding a reason is allowed; removing or renaming one is a breaking change.
 expectTypeOf<
