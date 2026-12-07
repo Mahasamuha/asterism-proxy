@@ -1,5 +1,8 @@
 import { prisma } from "../db.js";
+import { writeAudit } from "../admin/audit.js";
+import { isCanonicalClientIdUrl } from "../clients/cimd.js";
 import { lookupResourceServer } from "../resource-registry.js";
+import type { ExchangePolicy } from "../generated/prisma/client.js";
 
 export class ExchangePolicyError extends Error {}
 
@@ -43,4 +46,70 @@ export async function policiesForActor(actorResource: string) {
 
 export async function findPolicy(actorResource: string, targetResource: string) {
   return prisma.exchangePolicy.findUnique({ where: { actorResource_targetResource: { actorResource, targetResource } } });
+}
+
+export interface PolicyInput {
+  actorResource: string;
+  targetResource: string;
+  actorClientId: string;
+  scopes: string[];
+}
+
+/** The actor is a CIMD client, so its id must be the canonical https URL: any other spelling would never match the client presenting the token. */
+function validateActorClientId(actorClientId: string): void {
+  if (!isCanonicalClientIdUrl(actorClientId)) {
+    throw new ExchangePolicyError("The actor client id must be an https URL in canonical form (no fragment, credentials or trailing dot, and a path).");
+  }
+}
+
+const snapshotOf = (p: PolicyInput) => ({ actorClientId: p.actorClientId, actorResource: p.actorResource, targetResource: p.targetResource, scopes: p.scopes });
+const auditTargetOf = (p: Pick<PolicyInput, "actorResource" | "targetResource">) => `${p.actorResource} -> ${p.targetResource}`;
+
+export async function findPolicyById(id: string): Promise<ExchangePolicy | null> {
+  return prisma.exchangePolicy.findUnique({ where: { id } });
+}
+
+/** Stores a new policy and its audit row. A second policy for the same actor and target is refused. */
+export async function createPolicy(input: PolicyInput, actor: string): Promise<ExchangePolicy> {
+  validatePolicyInput(input.actorResource, input.targetResource, input.scopes);
+  validateActorClientId(input.actorClientId);
+  try {
+    return await prisma.$transaction(async (tx) => {
+      const row = await tx.exchangePolicy.create({ data: { ...snapshotOf(input), createdBy: actor } });
+      await writeAudit(tx, { actor, action: "exchange_policy.create", target: auditTargetOf(input), after: snapshotOf(input) });
+      return row;
+    });
+  } catch (err) {
+    // The unique (actorResource, targetResource) index: P2002 is Prisma's unique-constraint code.
+    if (typeof err === "object" && err !== null && (err as { code?: unknown }).code === "P2002") {
+      throw new ExchangePolicyError("A policy already exists for this actor and target. Edit or remove it instead.");
+    }
+    throw err;
+  }
+}
+
+/** Replaces the actor client id and scopes of one policy; the actor and target stay. */
+export async function updatePolicy(id: string, changes: { actorClientId: string; scopes: string[] }, actor: string): Promise<void> {
+  validateActorClientId(changes.actorClientId);
+  await prisma.$transaction(async (tx) => {
+    const before = await tx.exchangePolicy.findUnique({ where: { id } });
+    if (!before) throw new ExchangePolicyError("That policy no longer exists.");
+    const after: PolicyInput = { actorResource: before.actorResource, targetResource: before.targetResource, ...changes };
+    validatePolicyInput(after.actorResource, after.targetResource, after.scopes);
+    // updateMany, not update: a concurrent delete is a count of 0, not a Prisma P2025.
+    const { count } = await tx.exchangePolicy.updateMany({ where: { id }, data: { actorClientId: after.actorClientId, scopes: after.scopes } });
+    if (count === 0) throw new ExchangePolicyError("That policy no longer exists.");
+    await writeAudit(tx, { actor, action: "exchange_policy.update", target: auditTargetOf(after), before: snapshotOf(before), after: snapshotOf(after) });
+  });
+}
+
+/** Deletes the policy only. Users' GrantDelegation rows stay: inert without a policy, live again if it is re-added. */
+export async function deletePolicy(id: string, actor: string): Promise<void> {
+  await prisma.$transaction(async (tx) => {
+    const before = await tx.exchangePolicy.findUnique({ where: { id } });
+    if (!before) throw new ExchangePolicyError("That policy no longer exists.");
+    const { count } = await tx.exchangePolicy.deleteMany({ where: { id } });
+    if (count === 0) throw new ExchangePolicyError("That policy no longer exists.");
+    await writeAudit(tx, { actor, action: "exchange_policy.delete", target: auditTargetOf(before), before: snapshotOf(before) });
+  });
 }

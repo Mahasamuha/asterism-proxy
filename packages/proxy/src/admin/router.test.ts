@@ -21,6 +21,10 @@ vi.mock("../resource-servers/service.js", async (importOriginal) => {
     updateResourceServer: vi.fn(),
   };
 });
+vi.mock("../oauth/exchange-policy.js", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../oauth/exchange-policy.js")>();
+  return { ExchangePolicyError: real.ExchangePolicyError, policiesForActor: vi.fn(), findPolicyById: vi.fn(), createPolicy: vi.fn(), updatePolicy: vi.fn(), deletePolicy: vi.fn() };
+});
 vi.mock("../clients/denylist.js", async (importOriginal) => {
   const real = await importOriginal<typeof import("../clients/denylist.js")>();
   return { DenylistError: real.DenylistError, checkReason: real.checkReason, addDenial: vi.fn(), previewDenial: vi.fn(), removeDenial: vi.fn(), listDenials: vi.fn() };
@@ -46,6 +50,7 @@ import { getSession, reauthenticatedAt } from "../identity/session.js";
 import { startUpstreamAuth } from "../identity/oidc.js";
 import { recheckUpstream } from "../identity/upstream-refresh.js";
 import * as svc from "../resource-servers/service.js";
+import * as exchange from "../oauth/exchange-policy.js";
 import * as denylist from "../clients/denylist.js";
 import * as statics from "../clients/static-clients.js";
 import { resetRateLimiters } from "../rate-limit.js";
@@ -59,6 +64,7 @@ const upstream = vi.mocked(startUpstreamAuth);
 const recheck = vi.mocked(recheckUpstream);
 const s = vi.mocked(svc);
 const d = vi.mocked(denylist);
+const x = vi.mocked(exchange);
 const sc = vi.mocked(statics);
 
 const CLIENT_ID = "static_" + "A".repeat(32);
@@ -115,6 +121,7 @@ beforeEach(() => {
   recheck.mockResolvedValue({ ok: true });
   s.findResourceServerById.mockResolvedValue(status());
   s.listResourceServers.mockResolvedValue([status()]);
+  x.policiesForActor.mockResolvedValue([]);
   d.listDenials.mockResolvedValue([]);
   sc.listStaticClients.mockResolvedValue([staticClient()]);
   sc.findStaticClient.mockResolvedValue(staticClient());
@@ -973,5 +980,132 @@ describe("over-long form fields", () => {
     expect(r.text).toContain("too long");
     expect(s.approveResourceServer).not.toHaveBeenCalled();
     expect(s.previewResourceServer).not.toHaveBeenCalled();
+  });
+});
+
+describe("token-exchange policies", () => {
+  const SERVER = "/admin/resource-servers/rs1";
+  const TARGET = "https://target.example.test/mcp";
+  const ACTOR_CLIENT = "https://module.example.test/client.json";
+  const policy = (over: Record<string, unknown> = {}) =>
+    ({ id: "pol1", actorClientId: ACTOR_CLIENT, actorResource: "https://mcp.example.test/mcp", targetResource: TARGET, scopes: ["read"], createdBy: "cli", ...over }) as NonNullable<Awaited<ReturnType<typeof exchange.findPolicyById>>>;
+  const create = { target_resource: TARGET, actor_client_id: ACTOR_CLIENT, scopes: "read write" };
+
+  beforeEach(() => {
+    s.listResourceServers.mockResolvedValue([status(), status({ id: "rs2", identifier: TARGET, displayName: "Target", scopes: [status().scopes[0]!, status().scopes[1]!] })]);
+    x.findPolicyById.mockResolvedValue(policy());
+    x.policiesForActor.mockResolvedValue([policy()] as never);
+  });
+
+  it("lists this server's policies with the target name, and offers the add form with delegable scopes", async () => {
+    const { text } = await open(SERVER);
+    expect(text).toContain("Token exchange");
+    expect(text).toContain(ACTOR_CLIENT);
+    expect(text).toContain("<strong>Target</strong>");
+    expect(text).toContain(`action="${SERVER}/exchange-policies/create"`);
+    expect(text).toContain(`action="${SERVER}/exchange-policies/pol1/update"`);
+    expect(text).toContain("<code>read</code>"); // admin is step-up, so not offered
+    expect(x.policiesForActor).toHaveBeenCalledWith("https://mcp.example.test/mcp");
+  });
+
+  it("creates a policy from space-separated scopes, as the signed-in admin, and redirects with a notice", async () => {
+    x.createPolicy.mockResolvedValue(policy());
+    const { res } = await post(`${SERVER}/exchange-policies/create`, create, SERVER);
+    expect(res.status).toBe(302);
+    expect(res.headers.get("location")).toBe(`${SERVER}?notice=policy-created`);
+    expect(x.createPolicy).toHaveBeenCalledWith({ actorResource: "https://mcp.example.test/mcp", targetResource: TARGET, actorClientId: ACTOR_CLIENT, scopes: ["read", "write"] }, "user:u1");
+  });
+
+  it("shows a refusal on the page with the add form refilled", async () => {
+    x.createPolicy.mockRejectedValue(new exchange.ExchangePolicyError('Scope "admin" is short-lived or needs a fresh sign-in, so it cannot be delegated.'));
+    const { res, text } = await post(`${SERVER}/exchange-policies/create`, { ...create, scopes: "admin" }, SERVER);
+    expect(res.status).toBe(400);
+    expect(text).toContain("cannot be delegated");
+    expect(text).toContain('value="admin"');
+    expect(text).toContain(`value="${ACTOR_CLIENT}"`);
+  });
+
+  it("refuses an over-long field before it reaches the service", async () => {
+    const { res, text } = await post(`${SERVER}/exchange-policies/create`, { ...create, actor_client_id: "https://a.example/" + "x".repeat(2100) }, SERVER);
+    expect(res.status).toBe(400);
+    expect(text).toContain("too long");
+    expect(x.createPolicy).not.toHaveBeenCalled();
+  });
+
+  it("updates scopes and the actor client id", async () => {
+    const { res } = await post(`${SERVER}/exchange-policies/pol1/update`, { actor_client_id: ACTOR_CLIENT, scopes: "read" }, SERVER);
+    expect(res.status).toBe(302);
+    expect(res.headers.get("location")).toBe(`${SERVER}?notice=policy-saved`);
+    expect(x.updatePolicy).toHaveBeenCalledWith("pol1", { actorClientId: ACTOR_CLIENT, scopes: ["read"] }, "user:u1");
+  });
+
+  it("shows an update refusal on the page", async () => {
+    x.updatePolicy.mockRejectedValue(new exchange.ExchangePolicyError("At least one scope is required."));
+    const { res, text } = await post(`${SERVER}/exchange-policies/pol1/update`, { actor_client_id: ACTOR_CLIENT, scopes: "" }, SERVER);
+    expect(res.status).toBe(400);
+    expect(text).toContain("At least one scope is required.");
+  });
+
+  it("asks for confirmation before removing, saying the delegations stay, then removes", async () => {
+    const { text } = await open(`${SERVER}/exchange-policies/pol1/remove`);
+    expect(text).toContain("delegations stay");
+    expect(x.deletePolicy).not.toHaveBeenCalled();
+    const { res } = await post(`${SERVER}/exchange-policies/pol1/remove`, {}, `${SERVER}/exchange-policies/pol1/remove`);
+    expect(res.status).toBe(302);
+    expect(res.headers.get("location")).toBe(`${SERVER}?notice=policy-removed`);
+    expect(x.deletePolicy).toHaveBeenCalledWith("pol1", "user:u1");
+  });
+
+  it("answers 404 for a policy that belongs to another server or does not exist, on every route", async () => {
+    x.findPolicyById.mockResolvedValue(policy({ actorResource: "https://other.example.test/mcp" }));
+    expect((await open(`${SERVER}/exchange-policies/pol1/remove`)).res.status).toBe(404);
+    expect((await post(`${SERVER}/exchange-policies/pol1/update`, { actor_client_id: ACTOR_CLIENT, scopes: "read" }, SERVER)).res.status).toBe(404);
+    expect((await post(`${SERVER}/exchange-policies/pol1/remove`, {}, SERVER)).res.status).toBe(404);
+    x.findPolicyById.mockResolvedValue(null);
+    expect((await post(`${SERVER}/exchange-policies/pol1/remove`, {}, SERVER)).res.status).toBe(404);
+    expect(x.updatePolicy).not.toHaveBeenCalled();
+    expect(x.deletePolicy).not.toHaveBeenCalled();
+  });
+
+  const writes: [string, string, Record<string, string>][] = [
+    ["create", `${SERVER}/exchange-policies/create`, create],
+    ["update", `${SERVER}/exchange-policies/pol1/update`, { actor_client_id: ACTOR_CLIENT, scopes: "read" }],
+    ["remove", `${SERVER}/exchange-policies/pol1/remove`, {}],
+  ];
+  const untouched = () => {
+    expect(x.createPolicy).not.toHaveBeenCalled();
+    expect(x.updatePolicy).not.toHaveBeenCalled();
+    expect(x.deletePolicy).not.toHaveBeenCalled();
+  };
+
+  it("P0 a non-admin gets 403 on the confirm page", async () => {
+    m("localUser", "findUnique").mockResolvedValue({ id: "lu1", isAdmin: false, isActive: true, user: { deactivatedAt: null } });
+    expect((await getPath(app.baseUrl, `${SERVER}/exchange-policies/pol1/remove`)).status).toBe(403);
+  });
+
+  it.each(writes)("P0 %s is refused for a non-admin", async (_n, path, fields) => {
+    m("localUser", "findUnique").mockResolvedValue({ id: "lu1", isAdmin: false, isActive: true, user: { deactivatedAt: null } });
+    expect((await post(path, fields, SERVER)).res.status).toBe(403);
+    untouched();
+  });
+
+  it.each(writes)("P0 %s is refused without a session", async (_n, path, fields) => {
+    session.mockResolvedValue(null);
+    expect((await fetch(app.baseUrl + path, { method: "POST", ...form(fields) })).status).toBe(401);
+    untouched();
+  });
+
+  it.each(writes)("P0 %s is refused with a wrong or missing CSRF token", async (_n, path, fields) => {
+    expect((await post(path, fields, SERVER, "wrong")).res.status).toBe(403);
+    expect((await fetch(app.baseUrl + path, { method: "POST", ...form(fields) })).status).toBe(403);
+    untouched();
+  });
+
+  it.each(writes)("P0 %s is refused after a stale re-authentication", async (_n, path, fields) => {
+    reauth.mockReturnValue(Date.now() - 10 * MIN - 5000);
+    const r = await post(path, fields, SERVER);
+    expect(r.res.status).toBe(401);
+    expect(r.text).toContain("/admin/reauth?return=");
+    untouched();
   });
 });

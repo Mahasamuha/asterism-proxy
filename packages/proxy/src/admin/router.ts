@@ -20,6 +20,7 @@ import {
   updateStaticClient,
   type StaticClient,
 } from "../clients/static-clients.js";
+import { createPolicy, deletePolicy, ExchangePolicyError, findPolicyById, policiesForActor, updatePolicy } from "../oauth/exchange-policy.js";
 import {
   acceptPendingMetadata,
   approveResourceServer,
@@ -61,6 +62,9 @@ const NOTICES: Record<string, string> = {
   accepted: "Pending changes accepted.",
   removed: "Server removed.",
   created: "Client registered.",
+  "policy-created": "Exchange policy added.",
+  "policy-saved": "Exchange policy saved.",
+  "policy-removed": "Exchange policy removed. Users' delegations for it were kept; they apply again if the policy is re-added.",
   "client-saved": "Client saved. Existing grants were not changed.",
   "client-removed":
     "Client removed. Its grants and refresh tokens were revoked; access tokens already issued stay valid until they expire (at most 15 minutes). The counts are in the audit log.",
@@ -309,14 +313,40 @@ function withAge(status: ResourceServerStatus, now = Date.now()) {
   };
 }
 
-function renderServer(res: Response, status: ResourceServerStatus, extra: { error?: string | null; notice?: string | null }, code = 200): void {
-  render(res, "server", { s: withAge(status), ...extra }, code);
+interface PolicyForm {
+  targetResource: string;
+  actorClientId: string;
+  scopes: string;
+}
+
+const EMPTY_POLICY_FORM: PolicyForm = { targetResource: "", actorClientId: "", scopes: "" };
+
+/** Splits a space- or comma-separated scope field, dropping blanks. */
+function parseScopes(raw: string): string[] {
+  return raw.split(/[\s,]+/).filter((s) => s !== "");
+}
+
+/** What the admin submitted, untrimmed and uncapped, for echoing back into the add form. */
+function submittedPolicyFormOf(body: Record<string, unknown>): PolicyForm {
+  return { targetResource: stringField(body, "target_resource") ?? "", actorClientId: stringField(body, "actor_client_id") ?? "", scopes: stringField(body, "scopes") ?? "" };
+}
+
+/** The server's page. `policyForm` refills the add-policy form after a refusal. */
+async function renderServer(res: Response, status: ResourceServerStatus, extra: { error?: string | null; notice?: string | null; policyForm?: PolicyForm }, code = 200): Promise<void> {
+  const [policies, servers] = await Promise.all([policiesForActor(status.identifier), listResourceServers()]);
+  const names = new Map(servers.map((srv) => [srv.identifier, srv.displayName]));
+  // Targets: every other server, with the scopes a policy may grant (not short-lived, step-up or fresh-sign-in).
+  const targets = servers
+    .filter((srv) => srv.identifier !== status.identifier)
+    .map((srv) => ({ identifier: srv.identifier, displayName: srv.displayName, delegable: srv.scopes.filter((sc) => !sc.shortLived && !sc.freshSignIn).map((sc) => sc.name) }));
+  const exchangePolicies = policies.map((p) => ({ ...p, targetName: names.get(p.targetResource) ?? null }));
+  render(res, "server", { s: withAge(status), exchangePolicies, targets, policyForm: EMPTY_POLICY_FORM, ...extra }, code);
 }
 
 adminRouter.get("/admin/resource-servers/:id", async (req, res) => {
   if (!(await requireAdminPage(req, res))) return;
   const status = await serverOr404(req, res);
-  if (status) renderServer(res, status, { notice: noticeOf(req) });
+  if (status) await renderServer(res, status, { notice: noticeOf(req) });
 });
 
 /** Runs a service call for the server in the URL; a ResourceServerError is
@@ -337,7 +367,7 @@ async function serverWrite(
     await run(status, bodyOf(req), admin);
   } catch (err) {
     if (!(err instanceof ResourceServerError)) throw err;
-    renderServer(res, status, { error: err.message }, 400);
+    await renderServer(res, status, { error: err.message }, 400);
     return;
   }
   res.redirect(`${back}?notice=${notice}`);
@@ -400,7 +430,7 @@ adminRouter.post("/admin/resource-servers/:id/refresh", async (req, res) => {
   }
   // The failure is recorded on the row and the old snapshot stays in use.
   const latest = (await findResourceServerById(status.id)) ?? status;
-  renderServer(res, latest, { error: `Refresh failed: ${result.error}` });
+  await renderServer(res, latest, { error: `Refresh failed: ${result.error}` });
 });
 
 adminRouter.get("/admin/resource-servers/:id/remove", async (req, res) => {
@@ -423,6 +453,89 @@ adminRouter.post("/admin/resource-servers/:id/remove", async (req, res) => {
     return;
   }
   res.redirect("/admin/resource-servers?notice=removed");
+});
+
+// ---------------------------------------------------------------------------
+// Token-exchange policies (listed on the actor's server page)
+// ---------------------------------------------------------------------------
+
+adminRouter.post("/admin/resource-servers/:id/exchange-policies/create", async (req, res) => {
+  const id = idParam(req);
+  const back = id === null ? "/admin/resource-servers" : `/admin/resource-servers/${id}`;
+  const admin = await requireAdminWrite(req, res, back);
+  if (!admin) return;
+  const status = await serverOr404(req, res);
+  if (!status) return;
+  const body = bodyOf(req);
+  try {
+    await createPolicy(
+      { actorResource: status.identifier, targetResource: field(body, "target_resource"), actorClientId: field(body, "actor_client_id"), scopes: parseScopes(field(body, "scopes")) },
+      admin.actor
+    );
+    res.redirect(`${back}?notice=policy-created`);
+  } catch (err) {
+    if (!(err instanceof ExchangePolicyError || err instanceof FieldTooLongError)) throw err;
+    await renderServer(res, status, { error: err.message, policyForm: submittedPolicyFormOf(body) }, 400);
+  }
+});
+
+/** The policy named by the URL, only if it belongs to the server in the URL; otherwise answers 404. */
+async function policyOr404(req: Request, res: Response, status: ResourceServerStatus) {
+  const policyId = req.params["policyId"];
+  const policy = typeof policyId === "string" && ID_RE.test(policyId) ? await findPolicyById(policyId) : null;
+  if (!policy || policy.actorResource !== status.identifier) {
+    notFound(res);
+    return null;
+  }
+  return policy;
+}
+
+adminRouter.post("/admin/resource-servers/:id/exchange-policies/:policyId/update", async (req, res) => {
+  const id = idParam(req);
+  const back = id === null ? "/admin/resource-servers" : `/admin/resource-servers/${id}`;
+  const admin = await requireAdminWrite(req, res, back);
+  if (!admin) return;
+  const status = await serverOr404(req, res);
+  if (!status) return;
+  const policy = await policyOr404(req, res, status);
+  if (!policy) return;
+  try {
+    const body = bodyOf(req);
+    await updatePolicy(policy.id, { actorClientId: field(body, "actor_client_id"), scopes: parseScopes(field(body, "scopes")) }, admin.actor);
+    res.redirect(`${back}?notice=policy-saved`);
+  } catch (err) {
+    if (!(err instanceof ExchangePolicyError || err instanceof FieldTooLongError)) throw err;
+    await renderServer(res, status, { error: err.message }, 400);
+  }
+});
+
+adminRouter.get("/admin/resource-servers/:id/exchange-policies/:policyId/remove", async (req, res) => {
+  if (!(await requireAdminPage(req, res))) return;
+  const status = await serverOr404(req, res);
+  if (!status) return;
+  const policy = await policyOr404(req, res, status);
+  if (policy) render(res, "exchange-policy-remove", { s: status, p: policy });
+});
+
+adminRouter.post("/admin/resource-servers/:id/exchange-policies/:policyId/remove", async (req, res) => {
+  const id = idParam(req);
+  const policyId = req.params["policyId"];
+  const back = id === null ? "/admin/resource-servers" : `/admin/resource-servers/${id}`;
+  const admin = await requireAdminWrite(req, res, typeof policyId === "string" && id !== null ? `${back}/exchange-policies/${policyId}/remove` : back);
+  if (!admin) return;
+  const status = await serverOr404(req, res);
+  if (!status) return;
+  const policy = await policyOr404(req, res, status);
+  if (!policy) return;
+  try {
+    await deletePolicy(policy.id, admin.actor);
+  } catch (err) {
+    if (!(err instanceof ExchangePolicyError)) throw err;
+    // The only refusal is "gone" (removed by a concurrent request).
+    notFound(res);
+    return;
+  }
+  res.redirect(`${back}?notice=policy-removed`);
 });
 
 // ---------------------------------------------------------------------------
