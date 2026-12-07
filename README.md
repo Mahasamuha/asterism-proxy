@@ -115,6 +115,7 @@ Inside the container, use `asterism-cli` with the same subcommands, for example 
 
 Further reading:
 - [docs/key-rotation.md](docs/key-rotation.md): the signing-key rotation runbook.
+- [docs/token-exchange.md](docs/token-exchange.md): on-behalf-of token exchange for proxying MCP servers (actors, policies, the actor contract).
 - [docs/testing.md](docs/testing.md): running the test suite.
 
 ## Development
