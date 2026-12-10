@@ -8,6 +8,12 @@ export interface VerifierConfig {
   /** Longest, in ms, cached signing keys are still used after the last successful JWKS fetch
    * when refreshes fail. Default 24 hours. Past it, verify throws `jwks_unavailable`. */
   maxStaleMs?: number;
+  /** Actor client ids (the `act.sub` of RFC 8693 delegated tokens) this server accepts tokens
+   * from. A delegated token still names the user's original client in `client_id`, so a server
+   * that has not opted in cannot tell a call through an actor from the client's own: by default
+   * (absent or empty) any token with an `act` claim is rejected, as `actor_not_allowed`. Entries
+   * must be non-empty strings. */
+  allowedActors?: readonly string[];
 }
 
 const MAX_IAT_SKEW_S = 60;
@@ -17,14 +23,19 @@ export interface Principal {
   clientId: string;
   scopes: string[];
   expiresAt: Date;
+  /** Set when the token was issued by RFC 8693 token exchange: the client acting on the user's
+   * behalf (the `act` claim's `sub`). `subject` is still the user and `clientId` the user's
+   * original client. Undefined for ordinary tokens; delegated tokens are rejected unless the
+   * actor is in `VerifierConfig.allowedActors`. */
+  actor?: { sub: string };
   /** Every payload claim except the registered/protocol ones (`iss`, `sub`, `aud`, `exp`, `nbf`,
-   * `iat`, `jti`, `client_id`, `scope`), e.g. `email` or `groups`. Values are passed through
+   * `iat`, `jti`, `client_id`, `scope`, `act`), e.g. `email` or `groups`. Values are passed through
    * unvalidated: checking their shape is the resource server's job. Always present; a plain
    * object that is fresh per call, and never carries `__proto__`, `constructor` or `prototype`. */
   claims: Record<string, unknown>;
 }
 
-const PROTOCOL_CLAIMS = new Set(["iss", "sub", "aud", "exp", "nbf", "iat", "jti", "client_id", "scope"]);
+const PROTOCOL_CLAIMS = new Set(["iss", "sub", "aud", "exp", "nbf", "iat", "jti", "client_id", "scope", "act"]);
 // A JSON payload can carry an own "__proto__" key; copying it by assignment would swap the
 // prototype of the result, so these keys are dropped rather than copied.
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
@@ -38,6 +49,14 @@ function extraClaims(payload: JWTPayload): Record<string, unknown> {
   return out;
 }
 
+// RFC 8693 §4.1. Only `sub` is kept: nested `act` (the delegation chain) and other members are
+// ignored. Returns null when `act` is present but has no non-empty string `sub`.
+function actorOf(act: unknown): { sub: string } | null {
+  if (typeof act !== "object" || act === null || Array.isArray(act)) return null;
+  const sub = (act as Record<string, unknown>)["sub"];
+  return typeof sub === "string" && sub !== "" ? { sub } : null;
+}
+
 export type TokenValidationReason =
   | "malformed"
   | "unknown_kid"
@@ -49,7 +68,8 @@ export type TokenValidationReason =
   | "invalid_audience"
   | "expired"
   | "not_yet_valid"
-  | "missing_claims";
+  | "missing_claims"
+  | "actor_not_allowed";
 
 export class TokenValidationError extends Error {
   readonly reason: TokenValidationReason;
@@ -65,6 +85,10 @@ export interface Verifier {
 }
 
 export function createVerifier(config: VerifierConfig): Verifier {
+  const allowedActors = new Set(config.allowedActors ?? []);
+  for (const actor of allowedActors) {
+    if (typeof actor !== "string" || actor === "") throw new Error("Invalid allowedActors entry: must be a non-empty string");
+  }
   const jwksCache = new JwksCache(config.issuer, config.jwksUri, { maxStaleMs: config.maxStaleMs });
 
   return {
@@ -153,15 +177,27 @@ export function createVerifier(config: VerifierConfig): Verifier {
         throw new TokenValidationError("not_yet_valid", "Token was issued in the future");
       }
 
+      // Delegated tokens (RFC 8693) are opt-in: once `act` is present it must be understood and
+      // its actor allowed, because client_id still names the user's original client.
+      let actor: { sub: string } | undefined;
+      if (payload["act"] !== undefined) {
+        const parsed = actorOf(payload["act"]);
+        if (!parsed) throw new TokenValidationError("actor_not_allowed", "Token act claim is malformed");
+        if (!allowedActors.has(parsed.sub)) throw new TokenValidationError("actor_not_allowed", "Token was issued to an actor this server does not accept");
+        actor = parsed;
+      }
+
       const scopeClaim = typeof payload["scope"] === "string" ? payload["scope"] : "";
 
-      return {
+      const principal: Principal = {
         subject: payload.sub,
         clientId: payload["client_id"],
         scopes: scopeClaim.split(" ").filter(Boolean),
         expiresAt: new Date(payload.exp * 1000),
         claims: extraClaims(payload),
       };
+      if (actor) principal.actor = actor;
+      return principal;
     },
   };
 }

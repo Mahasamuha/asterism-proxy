@@ -5,7 +5,23 @@ import { cookieClient, csrfFrom, type CookieClient } from "../test-helpers/http.
 import { bindBrowser, bindRouter } from "../test-helpers/fix-f-bind.js";
 
 vi.mock("../db.js", async () => ({ prisma: (await import("../test-helpers/oauth-harness.js")).createPrismaMock() }));
-vi.mock("../resource-registry.js", async () => (await import("../test-helpers/oauth-harness.js")).fakeResourceRegistry());
+// The harness registry plus a second server, the target of token-exchange delegations.
+vi.mock("../resource-registry.js", async () => {
+  const base = (await import("../test-helpers/oauth-harness.js")).fakeResourceRegistry();
+  const target = {
+    identifier: "https://target.example.test",
+    name: "Target MCP",
+    releaseClaims: ["email"] as string[],
+    scopes: [
+      { name: "read", description: "Read target things", shortLived: false, freshSignIn: false },
+      { name: "write", description: "Write target things", shortLived: false, freshSignIn: false },
+      { name: "ops", description: "Operate target", shortLived: false, freshSignIn: false, requireGroups: ["ops"] },
+      { name: "admin", description: "Administer target", shortLived: true, freshSignIn: false },
+      { name: "root", description: "Change target credentials", shortLived: true, freshSignIn: true },
+    ],
+  };
+  return { ...base, lookupResourceServer: (id: string) => (id === target.identifier ? target : base.lookupResourceServer(id)) };
+});
 vi.mock("../clients/cimd.js", () => ({ resolveClient: vi.fn() }));
 
 import { prisma } from "../db.js";
@@ -29,10 +45,13 @@ afterAll(() => app.close());
 
 /** What the last consent GET stored on the request (authorizationRequest.updateMany), as the next findUnique reads it back. */
 let shownClaims: string[] = [];
+/** Likewise for the delegations the GET listed (Json column, so any shape). */
+let shownDelegations: unknown = [];
 
 function flowRow(over: Record<string, unknown> = {}) {
   return {
     shownClaims,
+    shownDelegations,
     handle: "h1", clientId: CLIENT_ID, resource: RESOURCE, scopes: ["read"], redirectUri: REDIRECT_URI, state: "st", codeChallenge: "c".repeat(43),
     codeChallengeMethod: "S256", flowType: "oauth", subject: "u1", requireFreshLogin: false, expiresAt: new Date(Date.now() + 60_000), ...over,
   };
@@ -42,10 +61,14 @@ const deviceFlow = (over: Record<string, unknown> = {}) => flowRow({ flowType: "
 beforeEach(() => {
   db.reset();
   shownClaims = [];
-  m("authorizationRequest", "updateMany").mockImplementation(async ({ data }: { data: { shownClaims: string[] } }) => {
+  shownDelegations = [];
+  m("authorizationRequest", "updateMany").mockImplementation(async ({ data }: { data: { shownClaims: string[]; shownDelegations: unknown } }) => {
     shownClaims = data.shownClaims;
+    shownDelegations = data.shownDelegations;
     return { count: 1 };
   });
+  m("exchangePolicy", "findMany").mockResolvedValue([]);
+  m("grantDelegation", "findMany").mockResolvedValue([]);
   resolve.mockReset().mockResolvedValue(clientRow() as never);
   m("authorizationRequest", "findUnique").mockImplementation(async () => flowRow());
   m("authorizationRequest", "deleteMany").mockResolvedValue({ count: 1 });
@@ -721,7 +744,7 @@ describe("group-gated scopes and released claims", () => {
     server.releaseClaims = ["email", "groups"];
     try {
       await consentGet();
-      expect(m("authorizationRequest", "updateMany")).toHaveBeenCalledWith({ where: { handle: "h1" }, data: { shownClaims: ["email", "groups"] } });
+      expect(m("authorizationRequest", "updateMany")).toHaveBeenCalledWith({ where: { handle: "h1" }, data: { shownClaims: ["email", "groups"], shownDelegations: [] } });
     } finally {
       server.releaseClaims = [];
     }
@@ -793,5 +816,169 @@ describe("group-gated scopes and released claims", () => {
     } finally {
       server.releaseClaims = [];
     }
+  });
+});
+
+describe("delegations (token exchange on the user's behalf)", () => {
+  const TARGET = "https://target.example.test";
+  const policy = (scopes: string[], over: Record<string, unknown> = {}) => ({ actorResource: RESOURCE, targetResource: TARGET, scopes, ...over });
+  const withPolicy = (...rows: ReturnType<typeof policy>[]) => m("exchangePolicy", "findMany").mockResolvedValue(rows);
+  const upserts = () => m("grantDelegation", "upsert").mock.calls.map((c) => c[0]);
+  const inGroups = (groups: string[]) => m("user", "findUnique").mockResolvedValue({ lastKnownClaims: { groups } });
+
+  it("the section appears only when a policy exists for this resource", async () => {
+    expect((await consentGet()).text).not.toContain("can also reach");
+    withPolicy(policy(["read", "write"]));
+    const text = (await consentGet()).text;
+    expect(m("exchangePolicy", "findMany").mock.calls.at(-1)![0].where).toEqual({ actorResource: RESOURCE });
+    expect(text).toMatch(/<strong>[^<]+<\/strong>, through <strong>Test MCP<\/strong>, can also reach on your behalf:/);
+    expect(text).toContain("Target MCP — Read target things, Write target things, and share email");
+  });
+
+  it("a policy whose target is no longer registered is not listed", async () => {
+    withPolicy(policy(["read"], { targetResource: "https://gone.example.test" }));
+    expect((await consentGet()).text).not.toContain("can also reach");
+  });
+
+  it("drops scopes the target no longer declares, short-lived and fresh-sign-in scopes; a target left with none is not listed", async () => {
+    withPolicy(policy(["read", "nonexistent", "admin", "root"]));
+    const text = (await consentGet()).text;
+    expect(text).toContain("Read target things");
+    expect(text).not.toContain("Administer target");
+    expect(text).not.toContain("Change target credentials");
+    expect(shownDelegations).toEqual([{ targetResource: TARGET, scopes: ["read"], releasedClaims: ["email"] }]);
+
+    withPolicy(policy(["admin", "root"]));
+    expect((await consentGet()).text).not.toContain("can also reach");
+    expect(shownDelegations).toEqual([]);
+  });
+
+  it("a requireGroups scope is listed only for a user in one of its groups", async () => {
+    withPolicy(policy(["read", "ops"]));
+    inGroups(["staff"]);
+    expect((await consentGet()).text).not.toContain("Operate target");
+    expect(shownDelegations).toEqual([{ targetResource: TARGET, scopes: ["read"], releasedClaims: ["email"] }]);
+    inGroups(["ops"]);
+    expect((await consentGet()).text).toContain("Operate target");
+  });
+
+  it("the GET pins the listed delegations next to the claims in one write", async () => {
+    withPolicy(policy(["read", "write"]));
+    await consentGet();
+    expect(m("authorizationRequest", "updateMany")).toHaveBeenCalledTimes(1);
+    expect(m("authorizationRequest", "updateMany")).toHaveBeenCalledWith({
+      where: { handle: "h1" },
+      data: { shownClaims: [], shownDelegations: [{ targetResource: TARGET, scopes: ["read", "write"], releasedClaims: ["email"] }] },
+    });
+  });
+
+  it("approval records one delegation per shown target on the grant, in the same transaction", async () => {
+    withPolicy(policy(["read", "write"]));
+    const r = await submit();
+    expect(r.status).toBe(302);
+    expect(upserts()).toEqual([
+      {
+        where: { grantId_targetResource: { grantId: "g-new", targetResource: TARGET } },
+        create: { grantId: "g-new", targetResource: TARGET, scopes: ["read", "write"], releasedClaims: ["email"] },
+        update: { scopes: ["read", "write"], releasedClaims: ["email"] },
+      },
+    ]);
+    expect(db.$transaction).toHaveBeenCalledTimes(1);
+  });
+
+  it("the device flow records them too", async () => {
+    m("authorizationRequest", "findUnique").mockImplementation(async () => deviceFlow());
+    withPolicy(policy(["read"]));
+    const r = await submit();
+    expect(r.text).toContain("Access granted.");
+    expect(upserts()).toHaveLength(1);
+    expect(upserts()[0].create).toEqual({ grantId: "g-new", targetResource: TARGET, scopes: ["read"], releasedClaims: ["email"] });
+  });
+
+  it("nothing shown, nothing recorded, and no policy lookup on approve", async () => {
+    await submit();
+    expect(upserts()).toEqual([]);
+    // Only the GET's lookup.
+    expect(m("exchangePolicy", "findMany")).toHaveBeenCalledTimes(1);
+  });
+
+  it("re-approving a revoked grant deletes its old delegations first, and does not carry their scopes over", async () => {
+    m("grant", "findUnique").mockResolvedValue({ id: "g-old", scopes: ["read"], revokedAt: new Date() });
+    m("grant", "upsert").mockResolvedValue({ id: "g-old" });
+    m("grantDelegation", "findMany").mockResolvedValue([{ targetResource: TARGET, scopes: ["write"], releasedClaims: ["email"] }]);
+    // The delete runs before the delegations are read back, so a real DB returns none.
+    m("grantDelegation", "deleteMany").mockImplementation(async () => {
+      m("grantDelegation", "findMany").mockResolvedValue([]);
+      return { count: 1 };
+    });
+    withPolicy(policy(["read"]));
+    await submit();
+    expect(m("grantDelegation", "deleteMany")).toHaveBeenCalledWith({ where: { grantId: "g-old" } });
+    expect(upserts()[0].create.scopes).toEqual(["read"]);
+  });
+
+  it("a live grant keeps its delegations and unions scopes and claims", async () => {
+    m("grant", "findUnique").mockResolvedValue({ id: "g-old", scopes: ["read"], revokedAt: null });
+    m("grant", "upsert").mockResolvedValue({ id: "g-old" });
+    m("grantDelegation", "findMany").mockResolvedValue([{ targetResource: TARGET, scopes: ["write"], releasedClaims: ["name"] }]);
+    withPolicy(policy(["read"]));
+    await submit();
+    expect(m("grantDelegation", "deleteMany")).not.toHaveBeenCalled();
+    expect(upserts()[0].update).toEqual({ scopes: ["write", "read"], releasedClaims: ["name", "email"] });
+  });
+
+  it("a policy narrowed between the GET and the POST records only the still-allowed scopes", async () => {
+    withPolicy(policy(["read", "write"]));
+    const client = await boundClient();
+    const page = await getPath(app.baseUrl, "/oauth/consent?flow=h1", client.fetch);
+    withPolicy(policy(["read"]));
+    await postForm(app.baseUrl, "/oauth/consent", { flow: "h1", action: "approve", csrf_token: csrfFrom(page.text) }, client.fetch);
+    expect(upserts()).toHaveLength(1);
+    expect(upserts()[0].create.scopes).toEqual(["read"]);
+  });
+
+  it("a policy removed between the GET and the POST records nothing", async () => {
+    withPolicy(policy(["read"]));
+    const client = await boundClient();
+    const page = await getPath(app.baseUrl, "/oauth/consent?flow=h1", client.fetch);
+    m("exchangePolicy", "findMany").mockResolvedValue([]);
+    await postForm(app.baseUrl, "/oauth/consent", { flow: "h1", action: "approve", csrf_token: csrfFrom(page.text) }, client.fetch);
+    expect(upserts()).toEqual([]);
+  });
+
+  it("a claim the target no longer releases is not recorded", async () => {
+    withPolicy(policy(["read"]));
+    const client = await boundClient();
+    const page = await getPath(app.baseUrl, "/oauth/consent?flow=h1", client.fetch);
+    const target = (await import("../resource-registry.js")).lookupResourceServer(TARGET)!;
+    target.releaseClaims = [];
+    try {
+      await postForm(app.baseUrl, "/oauth/consent", { flow: "h1", action: "approve", csrf_token: csrfFrom(page.text) }, client.fetch);
+      expect(upserts()[0].create.releasedClaims).toEqual([]);
+    } finally {
+      target.releaseClaims = ["email"];
+    }
+  });
+
+  it.each([
+    ["not an array", { targetResource: TARGET }],
+    ["an entry of the wrong shape", [{ targetResource: TARGET, scopes: "read", releasedClaims: [] }]],
+    ["a non-string scope", [{ targetResource: TARGET, scopes: [1], releasedClaims: [] }]],
+    ["null", null],
+  ])("a malformed shownDelegations (%s) records none", async (_n, malformed) => {
+    withPolicy(policy(["read"]));
+    const client = await boundClient();
+    const page = await getPath(app.baseUrl, "/oauth/consent?flow=h1", client.fetch);
+    shownDelegations = malformed;
+    const r = await postForm(app.baseUrl, "/oauth/consent", { flow: "h1", action: "approve", csrf_token: csrfFrom(page.text) }, client.fetch);
+    expect(r.status).toBe(302);
+    expect(upserts()).toEqual([]);
+  });
+
+  it("deny records nothing", async () => {
+    withPolicy(policy(["read"]));
+    await submit({ action: "deny" });
+    expect(upserts()).toEqual([]);
+    expect(m("grant", "upsert")).not.toHaveBeenCalled();
   });
 });

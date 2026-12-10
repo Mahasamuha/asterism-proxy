@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { generateKeyPair, exportJWK, importJWK, SignJWT, type JWK, type JWTPayload } from "jose";
+import { createLocalJWKSet, generateKeyPair, exportJWK, importJWK, jwtVerify, SignJWT, type JWK, type JWTPayload } from "jose";
+import { config } from "../config.js";
 import { prisma } from "../db.js";
 import { Prisma } from "../generated/prisma/client.js";
 import { createLogger } from "../logger.js";
@@ -156,4 +157,43 @@ export async function signJwt(payload: JWTPayload, expiresIn: string | number): 
     .setIssuedAt()
     .setExpirationTime(jwtExpiresIn)
     .sign(privateKey);
+}
+
+/** The token is not a valid, unexpired access token signed by this issuer. The
+ * token endpoint turns this into invalid_grant. The message never includes the token. */
+export class AccessTokenVerificationError extends Error {
+  constructor(reason: string) {
+    super(`access token rejected: ${reason}`);
+    this.name = "AccessTokenVerificationError";
+  }
+}
+
+const nonEmptyString = (v: unknown): v is string => typeof v === "string" && v.length > 0;
+
+/** Verifies an access token this proxy signed (e.g. an RFC 8693 subject token)
+ * against exactly the key set getJwks() publishes, so a token verifies here for as
+ * long as it would at a resource server. Checks signature, typ, iss and exp, then
+ * the claims mintAccessToken always sets. No clock tolerance: the same process
+ * minted it, and the exchange caps its lifetime by this exp.
+ *
+ * Reads the key set from the database on every call (signing-keys has no key cache). */
+export async function verifyOwnAccessToken(token: string): Promise<JWTPayload> {
+  try {
+    const jwks = createLocalJWKSet(await getJwks());
+    const { payload } = await jwtVerify(token, jwks, {
+      issuer: config.issuerUrl,
+      algorithms: [ALG],
+      typ: "at+jwt",
+      requiredClaims: ["exp"],
+    });
+    if (typeof payload.exp !== "number") throw new AccessTokenVerificationError("exp is not a number");
+    if (!nonEmptyString(payload.sub)) throw new AccessTokenVerificationError("sub is missing");
+    if (!nonEmptyString(payload["client_id"])) throw new AccessTokenVerificationError("client_id is missing");
+    if (!nonEmptyString(payload.aud)) throw new AccessTokenVerificationError("aud must be a single string");
+    return payload;
+  } catch (err) {
+    if (err instanceof AccessTokenVerificationError) throw err;
+    // jose messages describe the failed check ("exp" claim timestamp check failed), not the token.
+    throw new AccessTokenVerificationError(err instanceof Error ? err.message : "verification failed");
+  }
 }

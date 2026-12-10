@@ -8,7 +8,7 @@ import { loadRegistry, lookupResourceServer } from "../resource-registry.js";
 import { startApp, type StartedApp } from "../test-helpers/app.js";
 import { disconnectDb, truncateAll } from "../test-helpers/db.js";
 import { cookieClient, csrfFrom, form, type CookieClient } from "../test-helpers/http.js";
-import { seedLocalUser, seedResourceServer } from "../test-helpers/seed.js";
+import { seedClient, seedGrant, seedLocalUser, seedResourceServer } from "../test-helpers/seed.js";
 import { resetRateLimiters } from "../rate-limit.js";
 
 const fetchMock = vi.mocked(fetchResourceMetadata);
@@ -244,5 +244,108 @@ describe("admin UI", () => {
     jar.cookies.set("reauth", otherJar.cookies.get("reauth")!);
     expect((await post(jar, "/admin/clients", "/admin/clients/add", { value: "evil.example.com" })).status).toBe(401);
     expect(await prisma.deniedClient.count()).toBe(0);
+  });
+});
+
+describe("token-exchange policies", () => {
+  const ACTOR = "https://module.example.test/mcp";
+  const CLIENT = "https://module.example.test/client.json";
+  let actorRowId: string;
+
+  beforeEach(async () => {
+    const actor = await seedResourceServer({ identifier: ACTOR, displayName: "Module", scopes: [{ name: "use" }] });
+    actorRowId = actor.id;
+    await seedResourceServer({ identifier: ID, displayName: "Relay", scopes: [{ name: "relay" }, { name: "wipe", freshSignIn: true }] });
+    await loadRegistry();
+  });
+
+  const page = () => `/admin/resource-servers/${actorRowId}`;
+  const create = (jar: CookieClient, over: Record<string, string> = {}) =>
+    post(jar, page(), `${page()}/exchange-policies/create`, { target_resource: ID, actor_client_id: CLIENT, scopes: "relay", ...over });
+
+  it("an admin adds, edits and removes a policy; each change is audited and deletes users' delegations", async () => {
+    const jar = await adminJar();
+    const userId = (await prisma.localUser.findFirstOrThrow({ where: { username: "root" } })).userId;
+
+    const created = await create(jar);
+    expect(created.status).toBe(302);
+    expect(created.headers.get("location")).toBe(`${page()}?notice=policy-created`);
+    const row = await prisma.exchangePolicy.findFirstOrThrow({});
+    expect(row).toMatchObject({ actorResource: ACTOR, targetResource: ID, actorClientId: CLIENT, scopes: ["relay"], createdBy: `user:${userId}` });
+
+    const html = await (await jar.fetch(url(page()))).text();
+    expect(html).toContain("Relay");
+    expect(html).toContain(CLIENT);
+
+    // A delegation row for this target: editing or removing the policy deletes it, so users consent again.
+    const user = await prisma.user.findFirstOrThrow({});
+    const client = await seedClient({ clientId: CLIENT });
+    const grant = await seedGrant({ userId: user.id, clientId: client.clientId, resource: ACTOR });
+    const delegate = () => prisma.grantDelegation.create({ data: { grantId: grant.id, targetResource: ID, scopes: ["relay"] } });
+    await delegate();
+
+    const updated = await post(jar, page(), `${page()}/exchange-policies/${row.id}/update`, { actor_client_id: "https://module.example.test/other.json", scopes: "relay" });
+    expect(updated.status).toBe(302);
+    expect((await prisma.exchangePolicy.findUniqueOrThrow({ where: { id: row.id } })).actorClientId).toBe("https://module.example.test/other.json");
+    expect(await prisma.grantDelegation.count()).toBe(0);
+
+    await delegate();
+    const confirm = await (await jar.fetch(url(`${page()}/exchange-policies/${row.id}/remove`))).text();
+    expect(confirm).toContain("must consent again");
+    expect(await prisma.exchangePolicy.count()).toBe(1);
+    const removed = await post(jar, `${page()}/exchange-policies/${row.id}/remove`, `${page()}/exchange-policies/${row.id}/remove`, {});
+    expect(removed.status).toBe(302);
+    expect(await prisma.exchangePolicy.count()).toBe(0);
+    expect(await prisma.grantDelegation.count()).toBe(0);
+
+    const audits = await prisma.adminAuditLog.findMany({ where: { action: { startsWith: "exchange_policy." } }, orderBy: { at: "asc" } });
+    expect(audits.map((a) => a.action)).toEqual(["exchange_policy.create", "exchange_policy.update", "exchange_policy.delete"]);
+    expect(audits.every((a) => a.actor === `user:${userId}` && a.target === `${ACTOR} -> ${ID}`)).toBe(true);
+    expect(audits[1]).toMatchObject({ before: { actorClientId: CLIENT }, after: { actorClientId: "https://module.example.test/other.json" } });
+    expect(audits[2]!.before).toMatchObject({ scopes: ["relay"] });
+  });
+
+  it.each([
+    ["a fresh-sign-in scope", { scopes: "wipe" }, /cannot be delegated/],
+    ["an undeclared scope", { scopes: "nope" }, /not declared/],
+    ["an unregistered target", { target_resource: "https://nope.example.test/mcp" }, /not a registered/],
+    ["the actor as its own target", { target_resource: ACTOR }, /must differ/],
+    ["an http actor client id", { actor_client_id: "http://module.example.test/client.json" }, /canonical form/],
+    ["a non-canonical actor client id", { actor_client_id: "https://module.example.test/client.json#frag" }, /canonical form/],
+  ])("refuses %s with a message on the page and stores nothing", async (_n, over, message) => {
+    const jar = await adminJar();
+    const res = await create(jar, over);
+    expect(res.status).toBe(400);
+    expect(await res.text()).toMatch(message);
+    expect(await prisma.exchangePolicy.count()).toBe(0);
+    expect(await prisma.adminAuditLog.count({ where: { action: "exchange_policy.create" } })).toBe(0);
+  });
+
+  it("a second policy for the same actor and target is refused with a message, not a 500", async () => {
+    const jar = await adminJar();
+    expect((await create(jar)).status).toBe(302);
+    const dup = await create(jar, { actor_client_id: "https://module.example.test/second.json" });
+    expect(dup.status).toBe(400);
+    expect(await dup.text()).toContain("already exists");
+    expect(await prisma.exchangePolicy.count()).toBe(1);
+    expect(await prisma.adminAuditLog.count({ where: { action: "exchange_policy.create" } })).toBe(1);
+  });
+
+  it("P0 a non-admin, a missing CSRF token and a stale sign-in are all refused", async () => {
+    const { password } = await seedLocalUser({ username: "alice" });
+    const alice = cookieClient();
+    await signIn(alice, "alice", password, "/grants");
+    // The admin check runs before the CSRF check, so any token will do.
+    const refused = await alice.fetch(url(`${page()}/exchange-policies/create`), { method: "POST", ...form({ csrf_token: "x", target_resource: ID, actor_client_id: CLIENT, scopes: "relay" }) });
+    expect(refused.status).toBe(403);
+
+    const jar = await adminJar();
+    const noToken = await jar.fetch(url(`${page()}/exchange-policies/create`), { method: "POST", ...form({ target_resource: ID, actor_client_id: CLIENT, scopes: "relay" }) });
+    expect(noToken.status).toBe(403);
+    jar.cookies.delete("reauth");
+    const stale = await create(jar);
+    expect(stale.status).toBe(401);
+    expect(await stale.text()).toContain("/admin/reauth?return=");
+    expect(await prisma.exchangePolicy.count()).toBe(0);
   });
 });

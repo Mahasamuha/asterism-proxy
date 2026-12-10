@@ -14,6 +14,7 @@ import { getSessionUserId } from "../identity/session.js";
 import { incrementCounter } from "../metrics.js";
 import { bodyOf, stringField } from "../http-params.js";
 import { requestsFreshSignIn } from "./fresh-sign-in.js";
+import { delegableTargets, parseShownDelegations, recordDelegations } from "./delegations.js";
 import { allowFormSubmissionTo, CONSENT_FORM_SCRIPT } from "../security-headers.js";
 import type { AuthorizationRequest, Prisma } from "../generated/prisma/client.js";
 
@@ -351,9 +352,19 @@ consentRouter.get("/oauth/consent", async (req: Request, res: Response) => {
     return { name, description: scope?.description ?? name };
   });
 
+  // What the actor (this resource) may additionally reach on the user's behalf.
+  const delegations = await delegableTargets(authRequest.resource, authRequest.subject);
+
   // Pin what this page lists, so approving records exactly that (see POST).
-  // updateMany: a request consumed in the meantime is simply not there.
-  await prisma.authorizationRequest.updateMany({ where: { handle: authRequest.handle }, data: { shownClaims: resourceServer.releaseClaims } });
+  // One write for both lists. updateMany: a request consumed in the meantime is
+  // simply not there.
+  await prisma.authorizationRequest.updateMany({
+    where: { handle: authRequest.handle },
+    data: {
+      shownClaims: resourceServer.releaseClaims,
+      shownDelegations: delegations.map(({ targetResource, scopes, releasedClaims }) => ({ targetResource, scopes, releasedClaims })),
+    },
+  });
 
   // Bound to this flow and its user, so a token minted for one flow cannot approve another.
   const csrfToken = issueBoundCsrfToken(req, res, "csrf_consent", consentCsrfPurpose(authRequest.handle), authRequest.subject);
@@ -372,6 +383,7 @@ consentRouter.get("/oauth/consent", async (req: Request, res: Response) => {
     isLoopbackRedirect,
     resourceServerName: resourceServer.name,
     releasedClaims: resourceServer.releaseClaims,
+    delegations,
     scopes,
     unverified: client.trustLevel === "unverified",
     // The name, logo and domain shown come from the client's own metadata
@@ -432,6 +444,12 @@ consentRouter.post("/oauth/consent", async (req: Request, res: Response) => {
     return;
   }
 
+  // Delegations the page listed, limited to what policy, registry and the
+  // user's groups still allow now. Computed before the transaction; only when
+  // something was shown, so a plain consent costs no extra queries.
+  const shownDelegations = parseShownDelegations(authRequest.shownDelegations);
+  const allowedDelegations = shownDelegations.length > 0 ? await delegableTargets(authRequest.resource, authRequest.subject) : [];
+
   // Approving accumulates scopes onto any existing grant rather than
   // replacing it — approving a narrower follow-up request must not silently
   // drop previously granted permissions. The read-merge-write runs inside the
@@ -457,6 +475,10 @@ consentRouter.post("/oauth/consent", async (req: Request, res: Response) => {
       create: { userId: authRequest.subject, clientId: authRequest.clientId, resource: authRequest.resource, scopes: mergedScopes, releasedClaims: mergedClaims },
       update: { scopes: mergedScopes, releasedClaims: mergedClaims, revokedAt: null },
     });
+    // A revoked grant is re-approved from scratch, like its scopes above: reach
+    // the user withdrew must not come back with the re-approval.
+    if (existing && !live) await tx.grantDelegation.deleteMany({ where: { grantId: existing.id } });
+    await recordDelegations(tx, grant.id, shownDelegations, allowedDelegations);
     return grant.id;
   };
 

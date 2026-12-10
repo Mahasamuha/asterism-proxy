@@ -216,6 +216,28 @@ model ScopePolicy {
   @@map("scope_policies")
 }
 
+// Operator policy for token exchange (RFC 8693): the actor's tokens, whose `aud`
+// is actorResource, may be exchanged for a token for targetResource limited to
+// these scopes. Default deny. It only bounds what can be delegated; what is
+// delegated is the user's GrantDelegation.
+model ExchangePolicy {
+  id             String   @id @default(cuid())
+  // The module's CIMD client_id URL.
+  actorClientId  String   @map("actor_client_id")
+  // The module's own resource identifier, the `aud` of the tokens it receives.
+  actorResource  String   @map("actor_resource")
+  targetResource String   @map("target_resource")
+  scopes         String[] @default([])
+  // Actor label, e.g. `cli` or `user:<id>`.
+  createdBy      String   @map("created_by")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  @@unique([actorResource, targetResource])
+  @@index([actorResource])
+  @@map("exchange_policies")
+}
+
 model AdminAuditLog {
   id     String   @id @default(cuid())
   at     DateTime @default(now())
@@ -262,6 +284,10 @@ model AuthorizationRequest {
   // records these (still released by the registry), not whatever the registry
   // lists by the time the form is posted.
   shownClaims         String[] @default([]) @map("shown_claims")
+  // The delegations the consent page listed on its last GET, same idea as
+  // shownClaims: the approval records these, not whatever policy says by the
+  // time the form is posted.
+  shownDelegations    Json     @default("[]") @map("shown_delegations")
   createdAt           DateTime @default(now()) @map("created_at")
   expiresAt           DateTime @map("expires_at")
 
@@ -328,10 +354,27 @@ model Grant {
 
   user          User           @relation(fields: [userId], references: [id])
   refreshTokens RefreshToken[]
+  delegations   GrantDelegation[]
 
   @@unique([userId, clientId, resource])
   @@index([userId])
   @@map("grants")
+}
+
+// The user's consent, on the consent page for the actor's resource, to the actor
+// reaching targetResource on their behalf with these scopes.
+model GrantDelegation {
+  id             String   @id @default(cuid())
+  grantId        String   @map("grant_id")
+  targetResource String   @map("target_resource")
+  scopes         String[]
+  releasedClaims String[] @default([]) @map("released_claims")
+  grantedAt      DateTime @default(now()) @map("granted_at")
+
+  grant Grant @relation(fields: [grantId], references: [id], onDelete: Cascade)
+
+  @@unique([grantId, targetResource])
+  @@map("grant_delegations")
 }
 
 model RefreshToken {

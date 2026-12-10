@@ -74,6 +74,48 @@ describe("verify: accepted token", () => {
   });
 });
 
+describe("verify: delegated tokens (act claim)", () => {
+  const ACTOR = "actor-client";
+  const act = { sub: ACTOR, act: { sub: "nested" }, extra: 1 };
+
+  it("P0 rejects a token with an act claim when allowedActors is absent or empty", async () => {
+    const token = await sign(key, claims({ act }));
+    expect(await reasonOf(createVerifier(config()).verify(token))).toBe("actor_not_allowed");
+    expect(await reasonOf(createVerifier(config({ allowedActors: [] })).verify(token))).toBe("actor_not_allowed");
+  });
+
+  it("P0 accepts an allowed actor, surfaces act.sub as actor and keeps act out of claims", async () => {
+    const principal = await createVerifier(config({ allowedActors: ["other", ACTOR] })).verify(await sign(key, claims({ act, email: "a@b.test" })));
+    expect(principal.actor).toEqual({ sub: ACTOR });
+    expect(principal.subject).toBe("user-1");
+    expect(principal.clientId).toBe("client-1");
+    expect(principal.claims).toEqual({ email: "a@b.test" });
+  });
+
+  it("P0 rejects an actor not in allowedActors", async () => {
+    expect(await reasonOf(createVerifier(config({ allowedActors: ["other"] })).verify(await sign(key, claims({ act }))))).toBe("actor_not_allowed");
+  });
+
+  it("P0 rejects a malformed or null act even when an actor is allowed", async () => {
+    const v = createVerifier(config({ allowedActors: [ACTOR] }));
+    for (const bad of ["actor-client", ["actor-client"], [{ sub: ACTOR }], {}, { sub: 7 }, { sub: "" }, { sub: null }, { act: { sub: ACTOR } }, 5, true, null]) {
+      expect(await reasonOf(v.verify(await sign(key, claims({ act: bad }))))).toBe("actor_not_allowed");
+    }
+  });
+
+  it("P1 tokens without act are unaffected by allowedActors", async () => {
+    for (const allowedActors of [undefined, [], [ACTOR]]) {
+      const principal = await createVerifier(config({ allowedActors })).verify(await sign(key, claims()));
+      expect(Object.keys(principal).sort()).toEqual(["claims", "clientId", "expiresAt", "scopes", "subject"]);
+    }
+  });
+
+  it("P1 rejects empty or non-string allowedActors entries at creation", () => {
+    expect(() => createVerifier(config({ allowedActors: [""] }))).toThrow(/allowedActors/);
+    expect(() => createVerifier(config({ allowedActors: [7 as unknown as string] }))).toThrow(/allowedActors/);
+  });
+});
+
 describe("verify: audience", () => {
   it("P0 a different single audience is invalid_audience", async () => {
     expect(await reasonOf(createVerifier(config()).verify(await sign(key, claims({ aud: "https://other.example.test" }))))).toBe("invalid_audience");

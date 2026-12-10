@@ -6,7 +6,20 @@ import { bindBrowser, bindRouter } from "../test-helpers/fix-f-bind.js";
 import { disconnectDb, truncateAll } from "../test-helpers/db.js";
 import { seedClient, seedDeniedClient, seedDeviceCode, seedGrant, seedUser, sha256Hex } from "../test-helpers/seed.js";
 
-vi.mock("../resource-registry.js", async () => (await import("../test-helpers/oauth-harness.js")).fakeResourceRegistry());
+// The harness registry plus a second server, the target of token-exchange delegations.
+vi.mock("../resource-registry.js", async () => {
+  const base = (await import("../test-helpers/oauth-harness.js")).fakeResourceRegistry();
+  const target = {
+    identifier: "https://target.example.test",
+    name: "Target MCP",
+    releaseClaims: ["email"],
+    scopes: [
+      { name: "read", description: "Read target things", shortLived: false, freshSignIn: false },
+      { name: "write", description: "Write target things", shortLived: false, freshSignIn: false },
+    ],
+  };
+  return { ...base, lookupResourceServer: (id: string) => (id === target.identifier ? target : base.lookupResourceServer(id)) };
+});
 
 import { prisma } from "../db.js";
 import { DEVICE_FLOW_REDIRECT_URI_SENTINEL } from "./device.js";
@@ -234,5 +247,75 @@ describe("device flow consent over real rows (P0)", () => {
     const replies = await Promise.all(Array.from({ length: 10 }, () => submit()));
     expect(replies.filter((r) => r.status === 200 && r.text.includes("Access granted."))).toHaveLength(1);
     expect(await prisma.grant.count()).toBe(1);
+  });
+});
+
+describe("delegations over real rows", () => {
+  const TARGET = "https://target.example.test";
+  const policy = (scopes: string[]) =>
+    prisma.exchangePolicy.create({ data: { actorClientId: "https://module.example.test/c.json", actorResource: RESOURCE, targetResource: TARGET, scopes, createdBy: "test" } });
+  const delegations = (grantId: string) => prisma.grantDelegation.findMany({ where: { grantId } });
+
+  it("approval records the delegation on the grant, in the redirect flow", async () => {
+    await policy(["read", "write"]);
+    const f = await flow();
+    expect((await (await consentForm(f.handle))()).status).toBe(302);
+    const grant = await prisma.grant.findFirstOrThrow();
+    expect(await delegations(grant.id)).toMatchObject([{ targetResource: TARGET, scopes: ["read", "write"], releasedClaims: ["email"] }]);
+  });
+
+  it("approval records it in the device flow too", async () => {
+    await policy(["read"]);
+    const f = await flow({ device: { userCode: "ABCD2345" } });
+    await seedDeviceCode({ clientId: f.client.clientId, userCode: "ABCD2345" });
+    expect((await (await consentForm(f.handle))()).text).toContain("Access granted.");
+    const grant = await prisma.grant.findFirstOrThrow();
+    expect(await delegations(grant.id)).toMatchObject([{ targetResource: TARGET, scopes: ["read"] }]);
+  });
+
+  it("deny records nothing", async () => {
+    await policy(["read"]);
+    const f = await flow();
+    await (await consentForm(f.handle))("deny");
+    expect(await prisma.grantDelegation.count()).toBe(0);
+  });
+
+  it("re-approving a revoked grant does not resurrect the delegations it had", async () => {
+    const f = await flow();
+    const grant = await seedGrant({ userId: f.user.id, clientId: f.client.clientId, scopes: ["read"], revokedAt: new Date() });
+    await prisma.grantDelegation.create({ data: { grantId: grant.id, targetResource: TARGET, scopes: ["write"], releasedClaims: ["email"] } });
+    await policy(["read"]);
+    expect((await (await consentForm(f.handle))()).status).toBe(302);
+    expect(await delegations(grant.id)).toMatchObject([{ targetResource: TARGET, scopes: ["read"] }]);
+  });
+
+  it("re-approving a live grant unions the delegation's scopes", async () => {
+    const f = await flow();
+    const grant = await seedGrant({ userId: f.user.id, clientId: f.client.clientId, scopes: ["read"] });
+    await prisma.grantDelegation.create({ data: { grantId: grant.id, targetResource: TARGET, scopes: ["write"], releasedClaims: [] } });
+    await policy(["read"]);
+    expect((await (await consentForm(f.handle))()).status).toBe(302);
+    const [d] = await delegations(grant.id);
+    expect(d!.scopes.sort()).toEqual(["read", "write"]);
+    expect(d!.releasedClaims).toEqual(["email"]);
+  });
+
+  it("a policy narrowed after the page was shown limits what is recorded", async () => {
+    const p = await policy(["read", "write"]);
+    const f = await flow();
+    const submit = await consentForm(f.handle);
+    await prisma.exchangePolicy.update({ where: { id: p.id }, data: { scopes: ["read"] } });
+    expect((await submit()).status).toBe(302);
+    const grant = await prisma.grant.findFirstOrThrow();
+    expect(await delegations(grant.id)).toMatchObject([{ scopes: ["read"] }]);
+  });
+
+  it("a malformed shownDelegations records none", async () => {
+    await policy(["read"]);
+    const f = await flow();
+    const submit = await consentForm(f.handle);
+    await prisma.authorizationRequest.update({ where: { handle: f.handle }, data: { shownDelegations: [{ targetResource: 5 }] } });
+    expect((await submit()).status).toBe(302);
+    expect(await prisma.grantDelegation.count()).toBe(0);
   });
 });

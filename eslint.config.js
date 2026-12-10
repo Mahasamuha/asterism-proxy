@@ -33,6 +33,26 @@ export default tseslint.config(
           message: "Log errors as `{ err }` so the logger's serializer applies; do not pass `err: <expression>` (e.g. err.message).",
         },
       ],
+      // Client authentication happens in authenticateClient() only; calling the
+      // lower-level function directly skips client resolution and the OAuthError
+      // contract. Tests (below) may import it to mock or exercise it.
+      "no-restricted-imports": [
+        "error",
+        {
+          patterns: [
+            {
+              group: ["**/client-assertion.js"],
+              importNames: ["authenticateConfidentialClient"],
+              message: "Use authenticateClient() from client-assertion.js; it is the single place client authentication happens.",
+            },
+          ],
+        },
+      ],
     },
+  },
+
+  {
+    files: ["**/*.test.ts"],
+    rules: { "no-restricted-imports": "off" },
   },
 );

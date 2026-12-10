@@ -8,21 +8,22 @@ import { config } from "../config.js";
 vi.mock("../db.js", async () => ({ prisma: (await import("../test-helpers/oauth-harness.js")).createPrismaMock() }));
 vi.mock("../resource-registry.js", async () => (await import("../test-helpers/oauth-harness.js")).fakeResourceRegistry());
 vi.mock("../clients/cimd.js", () => ({ resolveClient: vi.fn() }));
-vi.mock("./client-assertion.js", () => ({ authenticateConfidentialClient: vi.fn() }));
+vi.mock("./client-assertion.js", () => ({ authenticateClient: vi.fn() }));
 vi.mock("../identity/oidc.js", () => ({ startUpstreamAuth: vi.fn() }));
 vi.mock("../identity/session.js", async (importOriginal) => ({ ...(await importOriginal<typeof import("../identity/session.js")>()), getSessionUserId: vi.fn() }));
 
 import { prisma } from "../db.js";
 import { resolveClient } from "../clients/cimd.js";
 import { getSessionUserId } from "../identity/session.js";
-import { authenticateConfidentialClient } from "./client-assertion.js";
+import { authenticateClient } from "./client-assertion.js";
+import { OAuthError } from "./oauth-error.js";
 import { grantsRouter } from "./grants.js";
 import { resetRateLimiters } from "../rate-limit.js";
 
 const db = prisma as unknown as ReturnType<typeof createPrismaMock>;
 const resolve = vi.mocked(resolveClient);
 const session = vi.mocked(getSessionUserId);
-const authenticate = vi.mocked(authenticateConfidentialClient);
+const authenticate = vi.mocked(authenticateClient);
 const m = (model: string, method: string) => db[model]![method]!;
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 
@@ -57,7 +58,13 @@ beforeEach(() => {
   resetRateLimiters();
   db.reset();
   resolve.mockReset().mockResolvedValue(clientRow() as never);
-  authenticate.mockReset().mockResolvedValue({ ok: true });
+  // Stands in for the real authenticateClient: resolve through the mocked
+  // resolveClient, and refuse an unresolvable client the way the real one does.
+  authenticate.mockReset().mockImplementation(async (clientId) => {
+    const client = await resolve(clientId);
+    if (!client) throw new OAuthError("invalid_client", "Client could not be resolved");
+    return client;
+  });
   session.mockReset().mockResolvedValue("u1");
   m("refreshToken", "updateMany").mockResolvedValue({ count: 2 });
   m("authorizationRequest", "create").mockResolvedValue({});
@@ -109,13 +116,12 @@ describe("POST /oauth/revoke (RFC 7009)", () => {
     expect(r.status).toBe(400);
     expect(r.json["error"]).toBe("invalid_client");
     expect(r.json["error_description"]).toBe("Client could not be resolved");
-    expect(authenticate).not.toHaveBeenCalled();
     expect(m("refreshToken", "updateMany")).not.toHaveBeenCalled();
   });
 
   it("a failing client assertion is rejected and revokes nothing (P0)", async () => {
     m("refreshToken", "findUnique").mockResolvedValue(rtEntry());
-    authenticate.mockResolvedValue({ ok: false, error: "invalid_client", errorDescription: "bad" });
+    authenticate.mockRejectedValue(new OAuthError("invalid_client", "bad"));
     const r = await revoke({ token: "rt", client_id: CLIENT_ID });
     expect(r.status).toBe(400);
     expect(r.json["error"]).toBe("invalid_client");
@@ -181,7 +187,7 @@ describe("POST /oauth/revoke (RFC 7009)", () => {
 describe("POST /grants/:id/revoke", () => {
   // csrfFrom needs a form on the page, so the listing needs at least one grant.
   beforeEach(() => {
-    m("grant", "findMany").mockResolvedValue([{ id: "g1", clientId: CLIENT_ID, resource: RESOURCE, scopes: ["read"], grantedAt: new Date() }]);
+    m("grant", "findMany").mockResolvedValue([{ id: "g1", clientId: CLIENT_ID, resource: RESOURCE, scopes: ["read"], grantedAt: new Date(), delegations: [] }]);
   });
   async function post(id: string, csrf: "valid" | "wrong" | "none" = "valid") {
     const client = cookieClient();
@@ -216,7 +222,7 @@ describe("POST /grants/:id/revoke", () => {
   });
 
   it("P0 the logout token does not work for the revoke form, nor the reverse (M4)", async () => {
-    m("grant", "findMany").mockResolvedValue([{ id: "g1", clientId: CLIENT_ID, resource: RESOURCE, scopes: [], grantedAt: new Date() }]);
+    m("grant", "findMany").mockResolvedValue([{ id: "g1", clientId: CLIENT_ID, resource: RESOURCE, scopes: [], grantedAt: new Date(), delegations: [] }]);
     m("grant", "findUnique").mockResolvedValue({ id: "g1", userId: "u1", clientId: CLIENT_ID, resource: RESOURCE });
     const client = cookieClient();
     const html = (await getPath(app.baseUrl, "/grants", client.fetch)).text;
@@ -285,6 +291,61 @@ describe("POST /grants/:id/revoke", () => {
   });
 });
 
+describe("POST /grants/:id/delegations/:delegationId/revoke", () => {
+  const delegation = (over: Record<string, unknown> = {}) => ({ id: "d1", grantId: "g1", targetResource: "https://target.example.test", grant: { id: "g1", userId: "u1" }, ...over });
+  // csrfFrom needs a form on the page, so the listing needs at least one grant.
+  beforeEach(() => {
+    m("grant", "findMany").mockResolvedValue([{ id: "g1", clientId: CLIENT_ID, resource: RESOURCE, scopes: ["read"], grantedAt: new Date(), delegations: [] }]);
+    m("grantDelegation", "findUnique").mockResolvedValue(delegation());
+    m("grantDelegation", "deleteMany").mockResolvedValue({ count: 1 });
+  });
+  async function post(csrf: "valid" | "wrong" | "none" = "valid", path = "/grants/g1/delegations/d1/revoke") {
+    const client = cookieClient();
+    const page = await getPath(app.baseUrl, "/grants", client.fetch);
+    const token = csrf === "valid" ? csrfFrom(page.text) : "0".repeat(64);
+    return postForm(app.baseUrl, path, csrf === "none" ? {} : { csrf_token: token }, client.fetch);
+  }
+
+  it("the owner deletes the delegation, keeps the grant, and returns to /grants", async () => {
+    const r = await post();
+    expect(r.status).toBe(302);
+    expect(r.headers.get("location")).toBe("/grants");
+    expect(m("grantDelegation", "deleteMany")).toHaveBeenCalledWith({ where: { id: "d1", grantId: "g1" } });
+    expect(m("grant", "updateMany")).not.toHaveBeenCalled();
+  });
+
+  it("a double-submit (delete count 0) is treated as already done, not a 500", async () => {
+    m("grantDelegation", "deleteMany").mockResolvedValue({ count: 0 });
+    const r = await post();
+    expect(r.status).toBe(302);
+    expect(r.headers.get("location")).toBe("/grants");
+  });
+
+  it("requires a session", async () => {
+    session.mockResolvedValue(null);
+    const r = await postForm(app.baseUrl, "/grants/g1/delegations/d1/revoke", { csrf_token: "x" });
+    expect(r.status).toBe(401);
+    expect(m("grantDelegation", "deleteMany")).not.toHaveBeenCalled();
+  });
+
+  it.each([["wrong"], ["none"]] as const)("a bad CSRF token (%s) is refused and deletes nothing", async (kind) => {
+    const r = await post(kind);
+    expect(r.status).toBe(403);
+    expect(m("grantDelegation", "deleteMany")).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["an unknown delegation", null],
+    ["another user's delegation", delegation({ grant: { id: "g1", userId: "someone-else" } })],
+    ["a delegation on a different grant than the URL names", delegation({ grantId: "g2", grant: { id: "g2", userId: "u1" } })],
+  ])("%s is a 404 and deletes nothing", async (_n, row) => {
+    m("grantDelegation", "findUnique").mockResolvedValue(row);
+    const r = await post();
+    expect(r.status).toBe(404);
+    expect(m("grantDelegation", "deleteMany")).not.toHaveBeenCalled();
+  });
+});
+
 describe("GET /grants and /auth/logout", () => {
   it("without a session starts a self-login flow instead of listing anything (P0)", async () => {
     session.mockResolvedValue(null);
@@ -295,7 +356,7 @@ describe("GET /grants and /auth/logout", () => {
   });
 
   it("lists only the signed-in user's live grants (P1)", async () => {
-    m("grant", "findMany").mockResolvedValue([{ id: "g1", clientId: CLIENT_ID, resource: RESOURCE, scopes: ["read", "write"], grantedAt: new Date("2026-01-02T03:04:05Z") }]);
+    m("grant", "findMany").mockResolvedValue([{ id: "g1", clientId: CLIENT_ID, resource: RESOURCE, scopes: ["read", "write"], grantedAt: new Date("2026-01-02T03:04:05Z"), delegations: [] }]);
     const r = await getPath(app.baseUrl, "/grants");
     expect(m("grant", "findMany").mock.calls[0]![0].where).toEqual({ userId: "u1", revokedAt: null });
     expect(r.text).toContain("Test client");
@@ -304,6 +365,25 @@ describe("GET /grants and /auth/logout", () => {
     expect(r.text).toContain("<code>read</code>, <code>write</code>");
     expect(r.text).toContain('action="/grants/g1/revoke"');
     expect(r.headers.getSetCookie().join(";")).toContain("csrf_grants=");
+  });
+
+  it("lists each grant's delegations with the target's name, scopes and shared claims, and a revoke form", async () => {
+    m("grant", "findMany").mockResolvedValue([
+      {
+        id: "g1", clientId: CLIENT_ID, resource: RESOURCE, scopes: ["read"], grantedAt: new Date(),
+        delegations: [
+          { id: "d1", targetResource: RESOURCE, scopes: ["read", "write"], releasedClaims: ["email"] },
+          { id: "d2", targetResource: "https://gone.example.test", scopes: ["<b>x</b>"], releasedClaims: [] },
+        ],
+      },
+    ]);
+    const r = await getPath(app.baseUrl, "/grants");
+    expect(m("grant", "findMany").mock.calls[0]![0].include).toEqual({ delegations: { orderBy: { targetResource: "asc" } } });
+    expect(r.text).toContain("can reach <strong>Test MCP</strong>: <code>read</code>, <code>write</code>, sharing email");
+    expect(r.text).toContain("<strong>https://gone.example.test</strong>");
+    expect(r.text).toContain("&lt;b&gt;x&lt;/b&gt;");
+    expect(r.text).toContain('action="/grants/g1/delegations/d1/revoke"');
+    expect(r.text).toContain('action="/grants/g1/delegations/d2/revoke"');
   });
 
   it("links to /admin for an admin and only for an admin", async () => {
@@ -316,7 +396,7 @@ describe("GET /grants and /auth/logout", () => {
 
   it("escapes hostile client names and scopes (P1)", async () => {
     resolve.mockResolvedValue(clientRow({ metadata: { client_name: "<img src=x onerror=alert(1)>" } }) as never);
-    m("grant", "findMany").mockResolvedValue([{ id: "g1", clientId: CLIENT_ID, resource: RESOURCE, scopes: ["<b>x</b>"], grantedAt: new Date() }]);
+    m("grant", "findMany").mockResolvedValue([{ id: "g1", clientId: CLIENT_ID, resource: RESOURCE, scopes: ["<b>x</b>"], grantedAt: new Date(), delegations: [] }]);
     const r = await getPath(app.baseUrl, "/grants");
     expect(r.text).not.toContain("<img src=x");
     expect(r.text).not.toContain("<b>x</b>");
@@ -327,7 +407,7 @@ describe("GET /grants and /auth/logout", () => {
     m("grant", "findMany").mockResolvedValue([]);
     expect((await getPath(app.baseUrl, "/grants")).text).toContain("No active grants");
     resolve.mockResolvedValue(null);
-    m("grant", "findMany").mockResolvedValue([{ id: "g1", clientId: CLIENT_ID, resource: "https://gone.example.test", scopes: [], grantedAt: new Date() }]);
+    m("grant", "findMany").mockResolvedValue([{ id: "g1", clientId: CLIENT_ID, resource: "https://gone.example.test", scopes: [], grantedAt: new Date(), delegations: [] }]);
     const r = await getPath(app.baseUrl, "/grants");
     expect(r.text).toContain(CLIENT_ID);
     expect(r.text).toContain("https://gone.example.test");

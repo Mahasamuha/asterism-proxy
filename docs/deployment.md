@@ -288,7 +288,8 @@ MCP servers describe themselves; asterism stores only your policy for them.
 - **Disabling is reversible; removing revokes every grant.** Disabling a server
   stops new authorizations and refreshes for it (`invalid_target` / `invalid_grant`);
   grants and refresh tokens are kept, and re-enabling brings them back. Removing it
-  deletes the server and its policy and, in the same transaction, revokes every
+  deletes the server, its scope policy, any token-exchange policies where it is the
+  actor or the target, and users' delegations to it and, in the same transaction, revokes every
   grant and refresh token for that identifier (the CLI and the audit row report the
   counts). Approving the same identifier again starts from no grants, so old grants
   are never revived under a new (or missing) policy. A token request for a resource
@@ -297,7 +298,8 @@ MCP servers describe themselves; asterism stores only your policy for them.
 - **Consent records what the user saw.** The claims listed on the consent page are
   stored on the pending request when the page is shown; approving records those
   claims that the server still releases, so a claim added to a server after the page
-  was shown is not consented to.
+  was shown is not consented to. The token-exchange delegations listed on the page
+  are pinned the same way: approving records the ones shown, not ones added later.
 
 ```
 asterism-cli resource-server list
@@ -328,6 +330,10 @@ set. Create the accounts that may later use the admin UI with
 registered clients, the client denylist, and shows the audit log. Apart from registered
 clients, which exist only in the UI, everything it does is also possible with
 `asterism-cli`; both write the same `admin_audit_log` rows (actor `user:<id>` or `cli`).
+
+A resource server's page has a "Token exchange" section for the policies that let
+another resource server act for users against it; see
+[token-exchange.md](token-exchange.md).
 
 - Who is an admin. An OIDC user whose normalized `groups` claim (after
   `OIDC_CLAIM_MAP`) contains one of `ADMIN_GROUPS`. The claim is re-checked with the
@@ -390,7 +396,7 @@ clients, which exist only in the UI, everything it does is also possible with
 ## Identity claims in access tokens
 
 By default an access token carries only `iss`, `sub`, `aud`, `client_id`, `scope`,
-`jti`, `iat` and `exp`. A resource server can ask for more, and a scope can be
+`jti`, `iat` and `exp` (and `act` on tokens issued by token exchange). A resource server can ask for more, and a scope can be
 limited to certain groups, using the upstream claims stored at each OIDC sign-in.
 Local-account users have no upstream claims: they release nothing and belong to
 no group.

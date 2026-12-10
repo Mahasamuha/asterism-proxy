@@ -86,6 +86,48 @@
     </div>
     <% } %>
 
+    <h2>Token exchange</h2>
+    <p class="muted">Lets this server act on behalf of its users: a token for this server, presented by the actor client below, may be exchanged for a token for the target server, limited to the listed scopes (only long-lived scopes can be listed). Users still consent per target. With no policy, nothing can be exchanged.</p>
+    <% if (exchangePolicies.length === 0) { %>
+    <%- include('../partials/empty', { title: 'No exchange policies', text: 'This server cannot exchange tokens for any other server.' }) %>
+    <% } else { %>
+    <% exchangePolicies.forEach(function (p) { %>
+    <% const edit = policyEdit && policyEdit.id === p.id ? policyEdit : null; %>
+    <form method="POST" action="/admin/resource-servers/<%= s.id %>/exchange-policies/<%= p.id %>/update" class="card">
+      <input type="hidden" name="csrf_token" value="<%= csrfToken %>">
+      <p>Target: <strong><%= p.targetName || 'unregistered server' %></strong> <code><%= p.targetResource %></code></p>
+      <label for="pc-<%= p.id %>">Actor client id</label>
+      <input id="pc-<%= p.id %>" name="actor_client_id" type="text" value="<%= edit ? edit.actorClientId : p.actorClientId %>" required>
+      <label for="ps-<%= p.id %>">Scopes (space-separated)</label>
+      <input id="ps-<%= p.id %>" name="scopes" type="text" value="<%= edit ? edit.scopes : p.scopes.join(' ') %>" required>
+      <div class="actions">
+        <button type="submit">save policy</button>
+        <a class="ghost" href="/admin/resource-servers/<%= s.id %>/exchange-policies/<%= p.id %>/remove">remove →</a>
+      </div>
+    </form>
+    <% }); %>
+    <% } %>
+    <% if (targets.length === 0) { %>
+    <p class="muted">No other resource servers are registered, so there is nothing to add a policy for.</p>
+    <% } else { %>
+    <form method="POST" action="/admin/resource-servers/<%= s.id %>/exchange-policies/create" class="card">
+      <input type="hidden" name="csrf_token" value="<%= csrfToken %>">
+      <label for="target_resource">Target server</label>
+      <select id="target_resource" name="target_resource" required>
+        <% targets.forEach(function (t) { %>
+        <option value="<%= t.identifier %>"<%= t.identifier === policyForm.targetResource ? ' selected' : '' %>><%= t.displayName %> (<%= t.identifier %>)</option>
+        <% }); %>
+      </select>
+      <p class="muted">Scopes that can be delegated:
+        <% targets.forEach(function (t) { %><br><%= t.displayName %>: <% if (t.delegable.length === 0) { %>none<% } else { %><code><%= t.delegable.join(' ') %></code><% } %><% }); %></p>
+      <label for="actor_client_id">Actor client id (the module's https client id URL)</label>
+      <input id="actor_client_id" name="actor_client_id" type="url" value="<%= policyForm.actorClientId %>" required>
+      <label for="scopes">Scopes (space-separated)</label>
+      <input id="scopes" name="scopes" type="text" value="<%= policyForm.scopes %>" required>
+      <div class="actions"><button type="submit">add policy</button></div>
+    </form>
+    <% } %>
+
     <h2>Remove</h2>
     <p><a class="ghost" href="/admin/resource-servers/<%= s.id %>/remove">remove this server →</a></p>
 <%- include('_foot') %>

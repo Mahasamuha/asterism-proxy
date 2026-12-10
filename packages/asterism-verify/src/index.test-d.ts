@@ -22,12 +22,13 @@ import {
   type VerifierConfig,
 } from "./index.js";
 
-expectTypeOf<VerifierConfig>().toEqualTypeOf<{ issuer: string; audience: string; jwksUri?: string; maxStaleMs?: number }>();
-expectTypeOf<Principal>().toEqualTypeOf<{ subject: string; clientId: string; scopes: string[]; expiresAt: Date; claims: Record<string, unknown> }>();
+expectTypeOf<VerifierConfig>().toEqualTypeOf<{ issuer: string; audience: string; jwksUri?: string; maxStaleMs?: number; allowedActors?: readonly string[] }>();
+expectTypeOf<Principal>().toEqualTypeOf<{ subject: string; clientId: string; scopes: string[]; expiresAt: Date; actor?: { sub: string }; claims: Record<string, unknown> }>();
+expectTypeOf<Principal["actor"]>().toEqualTypeOf<{ sub: string } | undefined>();
 
 // Adding a reason is allowed; removing or renaming one is a breaking change.
 expectTypeOf<
-  "malformed" | "unknown_kid" | "jwks_unavailable" | "invalid_signature" | "invalid_token_type" | "invalid_issuer" | "array_audience" | "invalid_audience" | "expired" | "not_yet_valid" | "missing_claims"
+  "malformed" | "unknown_kid" | "jwks_unavailable" | "invalid_signature" | "invalid_token_type" | "invalid_issuer" | "array_audience" | "invalid_audience" | "expired" | "not_yet_valid" | "missing_claims" | "actor_not_allowed"
 >().toExtend<TokenValidationReason>();
 
 expectTypeOf(createVerifier).parameters.toEqualTypeOf<[VerifierConfig]>();

@@ -1,5 +1,6 @@
 import { Router, Request, Response } from "express";
 import { config } from "../config.js";
+import { TOKEN_EXCHANGE_GRANT_TYPE } from "../clients/cimd.js";
 
 export const discoveryRouter: Router = Router();
 
@@ -22,6 +23,7 @@ function buildMetadata(): Record<string, unknown> {
       "authorization_code",
       "refresh_token",
       "urn:ietf:params:oauth:grant-type:device_code",
+      TOKEN_EXCHANGE_GRANT_TYPE,
     ],
     code_challenge_methods_supported: ["S256"],
     token_endpoint_auth_methods_supported: ["none", "private_key_jwt"],

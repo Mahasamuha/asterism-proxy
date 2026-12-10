@@ -41,10 +41,10 @@ describe("authorization server metadata (P1)", () => {
     });
   });
 
-  it("only S256 PKCE and the three supported grants are advertised", async () => {
+  it("only S256 PKCE and the four supported grants are advertised", async () => {
     const { json } = await getPath(app.baseUrl, PATHS[0]!);
     expect(json["code_challenge_methods_supported"]).toEqual(["S256"]);
-    expect(json["grant_types_supported"]).toEqual(["authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:device_code"]);
+    expect(json["grant_types_supported"]).toEqual(["authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:device_code", "urn:ietf:params:oauth:grant-type:token-exchange"]);
     expect(json["token_endpoint_auth_methods_supported"]).toEqual(["none", "private_key_jwt"]);
   });
 

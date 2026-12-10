@@ -5,7 +5,7 @@ import { config } from "../config.js";
 import { clearSignedCookie } from "../cookies.js";
 import { createLogger } from "../logger.js";
 import { resolveClient } from "../clients/cimd.js";
-import { authenticateConfidentialClient } from "./client-assertion.js";
+import { authenticateClient } from "./client-assertion.js";
 import { lookupResourceServer } from "../resource-registry.js";
 import { getSessionUserId, clearSession, revokeSessions } from "../identity/session.js";
 import { issueBoundCsrfToken, verifyBoundCsrfToken, LOGOUT_CSRF_PURPOSE } from "../identity/csrf.js";
@@ -97,6 +97,7 @@ grantsRouter.get("/grants", async (req: Request, res: Response) => {
   const grants = await prisma.grant.findMany({
     where: { userId, revokedAt: null },
     orderBy: { grantedAt: "desc" },
+    include: { delegations: { orderBy: { targetResource: "asc" } } },
   });
 
   const rows = await Promise.all(
@@ -119,6 +120,13 @@ grantsRouter.get("/grants", async (req: Request, res: Response) => {
         resourceServerName: resourceServer?.name ?? grant.resource,
         scopes: grant.scopes,
         grantedAt: grant.grantedAt,
+        delegations: grant.delegations.map((d) => ({
+          id: d.id,
+          // A target that is no longer registered still shows (by identifier) so it can be revoked.
+          targetName: lookupResourceServer(d.targetResource)?.name ?? d.targetResource,
+          scopes: d.scopes,
+          releasedClaims: d.releasedClaims,
+        })),
       };
     })
   );
@@ -176,6 +184,48 @@ grantsRouter.post("/grants/:id/revoke", async (req: Request, res: Response) => {
 });
 
 // ---------------------------------------------------------------------------
+// POST /grants/:id/delegations/:delegationId/revoke — withdraw one delegation
+// (what the actor may reach on the user's behalf) and keep the grant itself.
+// ---------------------------------------------------------------------------
+
+// Same token as the grant revoke: the button sits in the same /grants page, so it
+// shares that page's cookie, and the token is already bound to the user.
+grantsRouter.post("/grants/:id/delegations/:delegationId/revoke", async (req: Request, res: Response) => {
+  const userId = await getSessionUserId(req);
+  if (!userId) {
+    renderErrorPage(res, 401, "Not signed in.");
+    return;
+  }
+
+  if (!verifyBoundCsrfToken(req, "csrf_grants", GRANTS_CSRF_PURPOSE, userId)) {
+    renderErrorPage(res, 403, "Invalid or missing CSRF token. Please reload and try again.");
+    return;
+  }
+
+  const { id: grantId, delegationId } = req.params;
+  if (typeof grantId !== "string" || typeof delegationId !== "string") {
+    renderErrorPage(res, 404, "Delegation not found.");
+    return;
+  }
+  // The delegation must sit on the grant named in the URL, and that grant must be the user's.
+  const delegation = await prisma.grantDelegation.findUnique({ where: { id: delegationId }, include: { grant: true } });
+  if (!delegation || delegation.grantId !== grantId || delegation.grant.userId !== userId) {
+    renderErrorPage(res, 404, "Delegation not found.");
+    return;
+  }
+
+  // deleteMany, not delete: a double-submit finds the row already gone, which is success, not a 500.
+  const { count } = await prisma.grantDelegation.deleteMany({ where: { id: delegation.id, grantId } });
+  if (count === 0) {
+    res.redirect("/grants");
+    return;
+  }
+
+  log.info({ userId, grantId, delegationId: delegation.id, targetResource: delegation.targetResource }, "Delegation revoked");
+  res.redirect("/grants");
+});
+
+// ---------------------------------------------------------------------------
 // POST /oauth/revoke (RFC 7009) — programmatic revocation.
 // ---------------------------------------------------------------------------
 
@@ -219,19 +269,11 @@ grantsRouter.post("/oauth/revoke", limitOauthEndpoint, async (req: Request, res:
   const tokenHash = createHash("sha256").update(token).digest("hex");
   const entry = await prisma.refreshToken.findUnique({ where: { tokenHash } });
   if (entry && entry.clientId === client_id) {
-    const client = await resolveClient(client_id);
-    if (!client) {
-      // Not "nothing to authenticate": a private_key_jwt client whose metadata
-      // can't be fetched (an attacker can force that via the per-host fetch
-      // budget) would otherwise let a stolen token revoke without the assertion.
-      res.status(400).json({ error: "invalid_client", error_description: "Client could not be resolved" });
-      return;
-    }
-    const auth = await authenticateConfidentialClient(client, body);
-    if (!auth.ok) {
-      res.status(400).json({ error: auth.error, error_description: auth.errorDescription });
-      return;
-    }
+    // Throws invalid_client for an unresolvable client, deliberately not
+    // "nothing to authenticate": a private_key_jwt client whose metadata can't be
+    // fetched (an attacker can force that via the per-host fetch budget) would
+    // otherwise let a stolen token revoke without the assertion.
+    await authenticateClient(client_id, body);
     const result = await prisma.refreshToken.updateMany({
       where: { grantId: entry.grantId, revokedAt: null },
       data: { revokedAt: new Date() },

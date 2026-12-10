@@ -58,6 +58,7 @@ export const PROMETHEUS_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8
 const HELP: Record<string, string> = {
   refresh_reuse_detected_total: "Refresh token or authorization code replays that triggered descendant revocation.",
   tokens_issued_total: "Access tokens issued.",
+  token_exchange_total: "RFC 8693 token exchange requests by outcome (issued, or the OAuth error code).",
   device_flow_outcomes_total: "Terminal outcomes of device authorization flows.",
   consent_total: "Consent decisions.",
   local_login_failures_total: "Failed local account logins.",

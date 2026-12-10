@@ -120,7 +120,7 @@ describe("resource server service", () => {
     expect(isRegisteredResource(ID)).toBe(false);
     expect(await prisma.resourceServer.count()).toBe(0);
     expect(await prisma.scopePolicy.count()).toBe(0);
-    expect(await prisma.adminAuditLog.findMany()).toEqual([expect.objectContaining({ action: "resource-server.remove", target: ID, after: { grantsRevoked: 0, tokensRevoked: 0 } })]);
+    expect(await prisma.adminAuditLog.findMany()).toEqual([expect.objectContaining({ action: "resource-server.remove", target: ID, after: { grantsRevoked: 0, tokensRevoked: 0, exchangePoliciesDeleted: 0, delegationsDeleted: 0 } })]);
   });
 
   it("remove revokes the server's grants and refresh tokens, and only those, so re-approval revives nothing", async () => {
@@ -143,7 +143,31 @@ describe("resource server service", () => {
     for (const t of [t1, t2]) expect((await prisma.refreshToken.findUniqueOrThrow({ where: { tokenHash: t.row.tokenHash } })).revokedAt).not.toBeNull();
     expect((await prisma.refreshToken.findUniqueOrThrow({ where: { tokenHash: t3.row.tokenHash } })).revokedAt).toBeNull();
     const audit = await prisma.adminAuditLog.findFirstOrThrow({ where: { action: "resource-server.remove" } });
-    expect(audit.after).toEqual({ grantsRevoked: 1, tokensRevoked: 2 });
+    expect(audit.after).toEqual({ grantsRevoked: 1, tokensRevoked: 2, exchangePoliciesDeleted: 0, delegationsDeleted: 0 });
+  });
+
+  it("remove deletes exchange policies naming the server and delegations to it, and leaves unrelated ones", async () => {
+    const module = "https://module.example.test/mcp";
+    const unrelated = "https://unrelated.example.test/mcp";
+    await seedResourceServer({ identifier: ID, scopes: [{ name: "read" }] });
+    const user = await seedUser();
+    const client = await seedClient();
+    const moduleGrant = await seedGrant({ userId: user.id, clientId: client.clientId, resource: module });
+    const policy = (actorResource: string, targetResource: string) =>
+      prisma.exchangePolicy.create({ data: { actorResource, targetResource, actorClientId: "https://module.example.test/client.json", scopes: ["read"], createdBy: "cli" } });
+    await policy(module, ID);
+    await policy(ID, module);
+    await policy(module, unrelated);
+    // A delegation to the removed server hangs off a grant for another resource.
+    await prisma.grantDelegation.create({ data: { grantId: moduleGrant.id, targetResource: ID, scopes: ["read"], releasedClaims: [] } });
+    await prisma.grantDelegation.create({ data: { grantId: moduleGrant.id, targetResource: unrelated, scopes: ["read"], releasedClaims: [] } });
+
+    await removeResourceServer(ID, "cli");
+
+    expect((await prisma.exchangePolicy.findMany()).map((p) => p.targetResource)).toEqual([unrelated]);
+    expect((await prisma.grantDelegation.findMany()).map((d) => d.targetResource)).toEqual([unrelated]);
+    const audit = await prisma.adminAuditLog.findFirstOrThrow({ where: { action: "resource-server.remove" } });
+    expect(audit.after).toMatchObject({ exchangePoliciesDeleted: 2, delegationsDeleted: 1 });
   });
 
   it("two concurrent approvals of one identifier: one wins, the other is told it is already approved", async () => {

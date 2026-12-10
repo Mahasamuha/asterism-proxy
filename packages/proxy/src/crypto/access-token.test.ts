@@ -67,8 +67,9 @@ describe("mintAccessToken", () => {
   });
 
   it("mints only scopes the server still declares", async () => {
-    await mintAccessToken(params({ scopes: ["read", "dropped", "write"] }));
+    const out = await mintAccessToken(params({ scopes: ["read", "dropped", "write"] }));
     expect(h.signJwt.mock.calls[0]![0]["scope"]).toBe("read write");
+    expect(out.scopes).toEqual(["read", "write"]);
   });
 
   it("drops offline_access and undeclared scopes, and bases the lifetime on what is left", async () => {
@@ -142,6 +143,45 @@ describe("mintAccessToken", () => {
       h.servers.set(RELEASE, { scopes: [{ name: "read" }], releaseClaims: ["sub"] });
       h.findUnique.mockResolvedValue({ lastKnownClaims: { sub: "evil" } });
       await expect(mintAccessToken(params({ resource: RELEASE, releaseClaims: ["sub"] }))).rejects.toThrow(/reserved/);
+      expect(h.signJwt).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("actor and maxTtlSeconds (token exchange)", () => {
+    it("emits act only when an actor is given", async () => {
+      await mintAccessToken(params());
+      expect(h.signJwt.mock.calls[0]![0]).not.toHaveProperty("act");
+      await mintAccessToken(params({ actor: { sub: "actor-client" } }));
+      expect(h.signJwt.mock.calls[1]![0]["act"]).toEqual({ sub: "actor-client" });
+    });
+
+    it("cannot be shadowed or injected by a released claim named act (reserved, so minting fails)", async () => {
+      const RELEASE = "https://release.test";
+      h.servers.set(RELEASE, { scopes: [{ name: "read" }], releaseClaims: ["act"] });
+      h.findUnique.mockReset();
+      h.findUnique.mockResolvedValue({ lastKnownClaims: { act: { sub: "forged" } } });
+      await expect(mintAccessToken(params({ resource: RELEASE, releaseClaims: ["act"], actor: { sub: "real" } }))).rejects.toThrow(/reserved/);
+      await expect(mintAccessToken(params({ resource: RELEASE, releaseClaims: ["act"] }))).rejects.toThrow(/reserved/);
+      expect(h.signJwt).not.toHaveBeenCalled();
+    });
+
+    it("clamps the lifetime below the default", async () => {
+      const out = await mintAccessToken(params({ maxTtlSeconds: 120 }));
+      expect(out.expiresIn).toBe(120);
+      expect(h.signJwt.mock.calls[0]![1]).toBe(120);
+    });
+
+    it("keeps the default when the cap is larger", async () => {
+      expect((await mintAccessToken(params({ maxTtlSeconds: 3600 }))).expiresIn).toBe(900);
+    });
+
+    it("applies the cap on top of a shortLived scope", async () => {
+      expect((await mintAccessToken(params({ scopes: ["admin"], maxTtlSeconds: 3600 }))).expiresIn).toBe(300);
+      expect((await mintAccessToken(params({ scopes: ["admin"], maxTtlSeconds: 60 }))).expiresIn).toBe(60);
+    });
+
+    it.each([0, -5, Number.NaN, Number.POSITIVE_INFINITY])("throws for maxTtlSeconds %s", async (maxTtlSeconds) => {
+      await expect(mintAccessToken(params({ maxTtlSeconds }))).rejects.toThrow(/maxTtlSeconds/);
       expect(h.signJwt).not.toHaveBeenCalled();
     });
   });

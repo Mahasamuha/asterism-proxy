@@ -33,6 +33,7 @@ const CLIENT_NAME_MAX_LENGTH = 200;
 const UNSAFE_TEXT = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
 
 export const DEVICE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code";
+export const TOKEN_EXCHANGE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:token-exchange";
 
 // Grant types this server can actually issue; anything else in a document is
 // meaningless here and is dropped.
@@ -40,6 +41,7 @@ const SUPPORTED_GRANT_TYPES: readonly string[] = [
   "authorization_code",
   "refresh_token",
   DEVICE_GRANT_TYPE,
+  TOKEN_EXCHANGE_GRANT_TYPE,
 ];
 
 /** Whether the client's stored metadata declares the grant type. */
@@ -206,6 +208,13 @@ export function isCanonicalClientIdUrl(clientId: string): boolean {
   return url.href === clientId;
 }
 
+/** Whether a document's grant_types, after dropping unsupported entries, is exactly [token-exchange]. */
+function declaresExchangeOnly(grantTypesField: unknown): boolean {
+  if (!Array.isArray(grantTypesField)) return false;
+  const supported = grantTypesField.filter((g): g is string => typeof g === "string" && SUPPORTED_GRANT_TYPES.includes(g));
+  return supported.length > 0 && supported.every((g) => g === TOKEN_EXCHANGE_GRANT_TYPE);
+}
+
 /**
  * Validates a fetched document against §T9's rules. `fetchedFromUrl` is the
  * clientId we looked up. CIMD fetches don't follow redirects, so the document
@@ -236,35 +245,64 @@ export function validateDocument(fetchedFromUrl: string, raw: unknown): ClientMe
     throw new CimdValidationError("Document must not contain client secrets");
   }
 
-  const rawRedirectUris = doc["redirect_uris"];
-  if (!Array.isArray(rawRedirectUris) || rawRedirectUris.length === 0) {
-    throw new CimdValidationError("redirect_uris must be a non-empty array");
-  }
-  // Disallowed entries are dropped rather than failing the whole document, so a
-  // client listing extra URIs still works for the ones this server permits.
-  const redirectUris = rawRedirectUris.filter(isAllowedRedirectUri);
-  if (redirectUris.length === 0) {
-    throw new CimdValidationError("none of the redirect_uris are allowed");
-  }
-
-  // This AS only ever issues authorization codes (§1) — response_types must
-  // declare "code", and grant_types must be consistent with that.
-  const responseTypesField = doc["response_types"];
-  const responseTypes = responseTypesField === undefined ? ["code"] : responseTypesField;
-  if (!Array.isArray(responseTypes) || !responseTypes.includes("code")) {
-    throw new CimdValidationError('response_types must include "code" — this server only supports the authorization code flow');
+  // A token-exchange-only client (an actor that never sends a user through
+  // /oauth/authorize) declares exactly that grant type, so it has no use for
+  // redirect_uris or response_types. Every other shape, including one that mixes
+  // token exchange with authorization_code, keeps the rules below.
+  const exchangeOnly = declaresExchangeOnly(doc["grant_types"]);
+  if (exchangeOnly && doc["token_endpoint_auth_method"] !== "private_key_jwt") {
+    throw new CimdValidationError(
+      'a token-exchange client must set token_endpoint_auth_method to "private_key_jwt"; a public client cannot be an actor'
+    );
   }
 
-  const grantTypesField = doc["grant_types"];
-  // Unsupported grant types are dropped; absent means the default pair.
-  const grantTypes =
-    grantTypesField === undefined
-      ? [...DEFAULT_GRANT_TYPES]
-      : Array.isArray(grantTypesField)
-        ? grantTypesField.filter((g): g is string => typeof g === "string" && SUPPORTED_GRANT_TYPES.includes(g))
-        : null;
-  if (!grantTypes || !grantTypes.includes("authorization_code")) {
-    throw new CimdValidationError('grant_types must include "authorization_code" when response_types includes "code"');
+  let redirectUris: string[] = [];
+  let responseTypes: unknown = [];
+  let grantTypes: string[];
+  if (exchangeOnly) {
+    // redirect_uris must be absent or empty: with no redirect flow, a listed URI
+    // can only be a mistake or an attempt to make /oauth/authorize usable.
+    const rawUris = doc["redirect_uris"];
+    if (rawUris !== undefined && !(Array.isArray(rawUris) && rawUris.length === 0)) {
+      throw new CimdValidationError("redirect_uris must be omitted for a token-exchange-only client");
+    }
+    const rawTypes = doc["response_types"];
+    if (rawTypes !== undefined && !(Array.isArray(rawTypes) && rawTypes.length === 0)) {
+      throw new CimdValidationError("response_types must be omitted or empty for a token-exchange-only client");
+    }
+    grantTypes = [TOKEN_EXCHANGE_GRANT_TYPE];
+  } else {
+    const rawRedirectUris = doc["redirect_uris"];
+    if (!Array.isArray(rawRedirectUris) || rawRedirectUris.length === 0) {
+      throw new CimdValidationError("redirect_uris must be a non-empty array");
+    }
+    // Disallowed entries are dropped rather than failing the whole document, so a
+    // client listing extra URIs still works for the ones this server permits.
+    redirectUris = rawRedirectUris.filter(isAllowedRedirectUri);
+    if (redirectUris.length === 0) {
+      throw new CimdValidationError("none of the redirect_uris are allowed");
+    }
+
+    // This AS only ever issues authorization codes (§1) — response_types must
+    // declare "code", and grant_types must be consistent with that.
+    const responseTypesField = doc["response_types"];
+    responseTypes = responseTypesField === undefined ? ["code"] : responseTypesField;
+    if (!Array.isArray(responseTypes) || !responseTypes.includes("code")) {
+      throw new CimdValidationError('response_types must include "code" — this server only supports the authorization code flow');
+    }
+
+    const grantTypesField = doc["grant_types"];
+    // Unsupported grant types are dropped; absent means the default pair.
+    const parsedGrantTypes =
+      grantTypesField === undefined
+        ? [...DEFAULT_GRANT_TYPES]
+        : Array.isArray(grantTypesField)
+          ? grantTypesField.filter((g): g is string => typeof g === "string" && SUPPORTED_GRANT_TYPES.includes(g))
+          : null;
+    if (!parsedGrantTypes || !parsedGrantTypes.includes("authorization_code")) {
+      throw new CimdValidationError('grant_types must include "authorization_code" when response_types includes "code"');
+    }
+    grantTypes = parsedGrantTypes;
   }
 
   const authMethodField = doc["token_endpoint_auth_method"];

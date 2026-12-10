@@ -6,6 +6,8 @@ import { config } from "../config.js";
 import { createLogger } from "../logger.js";
 import type { OauthClient } from "../generated/prisma/client.js";
 import { stringField } from "../http-params.js";
+import { resolveClient } from "../clients/cimd.js";
+import { OAuthError } from "./oauth-error.js";
 
 const log = createLogger("client-assertion");
 
@@ -246,6 +248,12 @@ export interface ClientAuthResult {
   errorDescription?: string;
 }
 
+/** The client's declared token_endpoint_auth_method, "none" when absent. */
+export function authMethodOf(client: OauthClient): string {
+  const method = (client.metadata as Record<string, unknown> | null)?.["token_endpoint_auth_method"];
+  return typeof method === "string" ? method : "none";
+}
+
 /** Public clients (token_endpoint_auth_method: none) pass through
  * unconditionally. Confidential clients (private_key_jwt) must present a
  * verifying client_assertion — checked here, before the caller consumes
@@ -253,9 +261,8 @@ export interface ClientAuthResult {
  * something a legitimate follow-up attempt could still use. */
 export async function authenticateConfidentialClient(client: OauthClient, body: Record<string, unknown>): Promise<ClientAuthResult> {
   const metadata = client.metadata as Record<string, unknown>;
-  const authMethod = typeof metadata["token_endpoint_auth_method"] === "string" ? metadata["token_endpoint_auth_method"] : "none";
 
-  if (authMethod !== "private_key_jwt") {
+  if (authMethodOf(client) !== "private_key_jwt") {
     return { ok: true };
   }
 
@@ -283,4 +290,17 @@ export async function authenticateConfidentialClient(client: OauthClient, body: 
       errorDescription: err instanceof Error ? err.message : "client_assertion verification failed",
     };
   }
+}
+
+/** The single place token-endpoint-style client authentication happens: resolve
+ * `clientId`, then authenticate it (see authenticateConfidentialClient). Throws
+ * an OAuthError (invalid_client) on failure, which the error boundary turns into
+ * the 400 response. Callers call it before consuming anything, so a failed
+ * authentication leaves codes and tokens untouched. */
+export async function authenticateClient(clientId: string, body: Record<string, unknown>): Promise<OauthClient> {
+  const client = await resolveClient(clientId);
+  if (!client) throw new OAuthError("invalid_client", "Client could not be resolved");
+  const auth = await authenticateConfidentialClient(client, body);
+  if (!auth.ok) throw new OAuthError(auth.error ?? "invalid_client", auth.errorDescription);
+  return client;
 }

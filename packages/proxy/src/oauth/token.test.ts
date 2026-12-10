@@ -7,20 +7,22 @@ import {
 vi.mock("../db.js", async () => ({ prisma: (await import("../test-helpers/oauth-harness.js")).createPrismaMock() }));
 vi.mock("../resource-registry.js", async () => (await import("../test-helpers/oauth-harness.js")).fakeResourceRegistry());
 vi.mock("../clients/cimd.js", async (importOriginal) => ({ ...(await importOriginal<typeof import("../clients/cimd.js")>()), resolveClient: vi.fn() }));
-vi.mock("./client-assertion.js", () => ({ authenticateConfidentialClient: vi.fn() }));
+vi.mock("./client-assertion.js", () => ({ authenticateClient: vi.fn() }));
 vi.mock("../crypto/access-token.js", () => ({ mintAccessToken: vi.fn(), UnregisteredResourceError: class UnregisteredResourceError extends Error {} }));
 vi.mock("../identity/upstream-refresh.js", () => ({ recheckUpstream: vi.fn() }));
+vi.mock("./token-exchange.js", () => ({ handleTokenExchangeGrant: vi.fn(async (_body: unknown, res: { json: (b: unknown) => void }) => res.json({ dispatched: "token-exchange" })) }));
 
 import { prisma } from "../db.js";
 import { resolveClient } from "../clients/cimd.js";
-import { authenticateConfidentialClient } from "./client-assertion.js";
+import { authenticateClient } from "./client-assertion.js";
+import { OAuthError } from "./oauth-error.js";
 import { mintAccessToken, UnregisteredResourceError } from "../crypto/access-token.js";
 import { recheckUpstream } from "../identity/upstream-refresh.js";
 import { tokenRouter } from "./token.js";
 
 const db = prisma as unknown as ReturnType<typeof createPrismaMock>;
 const resolve = vi.mocked(resolveClient);
-const authenticate = vi.mocked(authenticateConfidentialClient);
+const authenticate = vi.mocked(authenticateClient);
 const mint = vi.mocked(mintAccessToken);
 const recheck = vi.mocked(recheckUpstream);
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -35,9 +37,15 @@ afterAll(() => app.close());
 beforeEach(() => {
   db.reset();
   resolve.mockReset().mockResolvedValue(clientRow() as never);
-  authenticate.mockReset().mockResolvedValue({ ok: true });
+  // Stands in for the real authenticateClient: resolve through the mocked
+  // resolveClient, and refuse an unresolvable client the way the real one does.
+  authenticate.mockReset().mockImplementation(async (clientId) => {
+    const client = await resolve(clientId);
+    if (!client) throw new OAuthError("invalid_client", "Client could not be resolved");
+    return client;
+  });
   m("user", "findFirst").mockResolvedValue({ id: "u1" });
-  mint.mockReset().mockResolvedValue({ accessToken: "access.jwt", expiresIn: 900 });
+  mint.mockReset().mockImplementation(async (p) => ({ accessToken: "access.jwt", expiresIn: 900, scopes: p.scopes }));
   recheck.mockReset().mockResolvedValue({ ok: true });
 });
 
@@ -87,6 +95,12 @@ describe("POST /oauth/token routing (P1)", () => {
     const r = await token(fields);
     expect(r.status).toBe(400);
     expect(r.json["error"]).toBe("unsupported_grant_type");
+  });
+
+  it("routes the token-exchange grant type to its handler", async () => {
+    const r = await token({ grant_type: "urn:ietf:params:oauth:grant-type:token-exchange" });
+    expect(r.status).toBe(200);
+    expect(r.json).toEqual({ dispatched: "token-exchange" });
   });
 
   it("a request with no body at all -> unsupported_grant_type, not a crash", async () => {
@@ -229,7 +243,7 @@ describe("authorization_code: code state machine (P0)", () => {
 
   it("replaying a consumed code that fails client authentication does not revoke", async () => {
     arrange(codeEntry({ consumedAt: new Date() }));
-    authenticate.mockResolvedValue({ ok: false, error: "invalid_client", errorDescription: "bad assertion" });
+    authenticate.mockRejectedValue(new OAuthError("invalid_client", "bad assertion"));
     const r = await token(codeFields());
     expect(r.json["error"]).toBe("invalid_client");
     expect(m("refreshToken", "updateMany")).not.toHaveBeenCalled();
@@ -282,7 +296,7 @@ describe("authorization_code: code state machine (P0)", () => {
 
   it("a bad client assertion rejects without consuming or minting", async () => {
     arrange();
-    authenticate.mockResolvedValue({ ok: false, error: "invalid_client", errorDescription: "bad assertion" });
+    authenticate.mockRejectedValue(new OAuthError("invalid_client", "bad assertion"));
     const r = await token(codeFields());
     expect(r.status).toBe(400);
     expect(r.json).toMatchObject({ error: "invalid_client", error_description: "bad assertion" });
@@ -509,7 +523,7 @@ describe("refresh_token grant", () => {
 
   it("a rotated token presented without client authentication is rejected before any revocation", async () => {
     arrangeRefresh(refreshEntry({ rotatedTo: "x" }));
-    authenticate.mockResolvedValue({ ok: false, error: "invalid_client", errorDescription: "no assertion" });
+    authenticate.mockRejectedValue(new OAuthError("invalid_client", "no assertion"));
     const r = await token(refreshFields());
     expect(r.json["error"]).toBe("invalid_client");
     expect(m("refreshToken", "updateMany")).not.toHaveBeenCalled();
@@ -537,7 +551,7 @@ describe("refresh_token grant", () => {
 
   it("a bad client assertion claims nothing", async () => {
     arrangeRefresh();
-    authenticate.mockResolvedValue({ ok: false, error: "invalid_client", errorDescription: "bad" });
+    authenticate.mockRejectedValue(new OAuthError("invalid_client", "bad"));
     await token(refreshFields());
     expect(m("refreshToken", "updateMany")).not.toHaveBeenCalled();
     expect(db.$transaction).not.toHaveBeenCalled();
@@ -693,7 +707,7 @@ describe("device_code grant", () => {
 
   it("a bad client assertion leaves the code unconsumed", async () => {
     arrangeDevice();
-    authenticate.mockResolvedValue({ ok: false, error: "invalid_client", errorDescription: "bad" });
+    authenticate.mockRejectedValue(new OAuthError("invalid_client", "bad"));
     const r = await token(deviceFields());
     expect(r.json["error"]).toBe("invalid_client");
     expect(m("deviceCode", "updateMany")).not.toHaveBeenCalled();

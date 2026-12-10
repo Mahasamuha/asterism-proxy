@@ -34,7 +34,7 @@ const verifier = createVerifier({
 
 try {
   const principal = await verifier.verify(token);
-  // principal: { subject, clientId, scopes, expiresAt, claims }
+  // principal: { subject, clientId, scopes, expiresAt, claims, actor? }
 } catch (err) {
   if (err instanceof TokenValidationError) console.warn(err.reason);
   throw err;
@@ -68,9 +68,21 @@ On success the middleware sets `req.principal`; type the request as `Authenticat
 
 ## Identity claims
 
-`principal.claims` holds every payload claim except the registered/protocol ones (`iss`, `sub`, `aud`, `exp`, `nbf`, `iat`, `jti`, `client_id`, `scope`), for example `email`, `groups` or `constellation_username` when the proxy releases them to your server. It is always present (an empty object when there are none). Values are passed through as-is; validate their shape yourself.
+`principal.claims` holds every payload claim except the registered/protocol ones (`iss`, `sub`, `aud`, `exp`, `nbf`, `iat`, `jti`, `client_id`, `scope`, `act`), for example `email`, `groups` or `constellation_username` when the proxy releases them to your server. It is always present (an empty object when there are none). Values are passed through as-is; validate their shape yourself.
 
 It is a fresh plain object per call. Keys named `__proto__`, `constructor` and `prototype` are dropped, so a hostile payload can't tamper with prototypes downstream.
+
+## Delegated tokens
+
+A token issued by RFC 8693 token exchange carries an `act` claim naming the client acting on the user's behalf. Its `client_id` is still the user's original client, so a server that ignores `act` could not tell a call made through an actor from the client's own. Delegated tokens are therefore **rejected unless you opt in** with `allowedActors`, the actor client ids you accept:
+
+```ts
+const config = { issuer, audience, allowedActors: ["https://module.example.test/client.json"] };
+```
+
+- A token with `act` is rejected with `TokenValidationError` reason `actor_not_allowed` when `allowedActors` is absent or empty, when `act.sub` is not listed, or when `act` is malformed (no non-empty string `sub`). The Express middleware answers it like any invalid token (401, `error="invalid_token"`).
+- An accepted token yields `principal.actor = { sub }`; `principal.subject` is still the user and `principal.clientId` the user's original client. `actor` is undefined for ordinary tokens. Only `act.sub` is read (nested `act` chains are ignored), and `act` never appears in `claims`.
+- `allowedActors` entries must be non-empty strings; `createVerifier` throws otherwise.
 
 ## Advertising scopes
 

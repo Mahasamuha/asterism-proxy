@@ -1,0 +1,13 @@
+<%- include('_head', { title: 'Remove exchange policy', nav: 'servers', back: { href: '/admin/resource-servers/' + s.id, text: s.displayName } }) %>
+    <div class="card">
+      <p>Remove the policy that lets <code><%= p.actorClientId %></code> exchange tokens for <strong><%= s.displayName %></strong> into tokens for <code><%= p.targetResource %></code> (scopes: <%= p.scopes.join(' ') %>)?</p>
+      <p>Users' delegations to that target through this policy are deleted too. They consented to this actor and these scopes, so if a policy is added back they must consent again.</p>
+      <form method="POST" action="/admin/resource-servers/<%= s.id %>/exchange-policies/<%= p.id %>/remove">
+        <input type="hidden" name="csrf_token" value="<%= csrfToken %>">
+        <div class="actions">
+          <button type="submit" class="danger">yes, remove it</button>
+          <a class="ghost" href="/admin/resource-servers/<%= s.id %>">cancel</a>
+        </div>
+      </form>
+    </div>
+<%- include('_foot') %>

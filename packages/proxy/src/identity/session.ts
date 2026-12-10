@@ -2,6 +2,7 @@ import { Request, Response } from "express";
 import { clearSignedCookie, readSignedCookie, setSignedCookie } from "../cookies.js";
 import { prisma } from "../db.js";
 import { FRESH_LOGIN_MAX_AGE_S } from "./self-login.js";
+import { ACTIVE_USER_WHERE } from "./user-status.js";
 
 const SESSION_COOKIE = "session";
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -103,7 +104,7 @@ export async function getSession(req: Request): Promise<{ userId: string; issued
   // One query: the User must not be deactivated, and if it has a LocalUser row
   // that must be active (OIDC users have none).
   const user = await prisma.user.findFirst({
-    where: { id: userId, sessionEpoch: Number(epochStr), deactivatedAt: null, OR: [{ localUser: null }, { localUser: { isActive: true } }] },
+    where: { id: userId, sessionEpoch: Number(epochStr), ...ACTIVE_USER_WHERE },
     select: { id: true },
   });
   return user ? { userId: user.id, issuedAtMs: Number(issuedAtStr) } : null;
